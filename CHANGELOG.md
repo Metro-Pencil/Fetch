@@ -1,3 +1,12 @@
+## v3.17.5 (2026-11-29) — Automatic DHT22 Latch-Up Bus Recovery & Optional GPIO26 Power-Cycle (Firmware-Only `3.15.2` / Build `12`)
+- **Automatic DHT22 Recovery (`recoverDht22Bus`)**: When DHT22 goes stale/NaN, the ESP32 now releases `GPIO 27` high-Z, sends a 25 ms wake/abort LOW pulse, waits 2.5 s idle HIGH, re-runs `dht.begin()`, and immediately retries with an uncached forced read (`readTemperature(false, true)`).
+- **Optional Hard Power-Cycle (`DHT_PWR_PIN = GPIO 26`)**: Drives `GPIO 26` HIGH at boot and cycles it LOW for 1.5 s → HIGH on consecutive failures—if you ever move the DHT22's VCC wire to `GPIO 26`, even deep silicon latch-ups recover automatically without touching the board.
+- **Clean Soft-Reboot Bus Release**: Releases `GPIO 27` high-Z for 150 ms at boot before `dht.begin()` so dashboard reboots mimic a hardware reset.
+
+## v3.17.4 (2026-11-29) — DS1307 Software Bit-Bang I2C Fallback (Firmware-Only `3.15.1` / Build `11`)
+- **Fixed `I2C err 4 at 0x68` despite `bbAck=1` & `bus: 0x50,0x68`**: Added a 20 kHz hardware `Wire` tier plus automatic fallback to an open-drain ~25 kHz software bit-bang I2C driver (`bbReadRegs7` / `bbWriteRegs7`) across `rtcBegin()`, `rtcHasValidTime()`, `rtcGetEpoch()`, and `rtcSetEpoch()` whenever ESP32 Core 3.x's hardware `Wire` driver fails on TinyRTC DS1307 modules.
+- **Dashboard untouched**: No dashboard files changed (remains `v3.17.3`).
+
 ## v3.17.3 (2026-11-28) — Scannable Side-by-Side Comparison Brief Format (Dashboard-Only)
 - **Side-by-Side Comparison Bullets**: Updated the Gemini prompt to organize briefs into 4 crisp sections (**Right Now: Indoor vs Outdoor**, **48-Hour Pattern & Mold Risk**, **Weekly, Monthly & Local Outlook**, **What to Do Today**) with simultaneous indoor-vs-outdoor and 7d-vs-30d comparisons on the same line instead of dense paragraphs.
 - **Rich Formatting**: Upgraded `formatAiBriefHtml()` and `themes.css` to render section headers, spaced comparison bullets, and XSS-safe `**bold**` key figures.
