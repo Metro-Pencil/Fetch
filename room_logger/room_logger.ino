@@ -155,8 +155,9 @@ const char* WIFI_CONFIG_TMP_FILE = "/wifi_networks.tmp";
 // already told me this one.
 #define BUTTON_PIN 0
 
-#define DHTPIN   27
-#define DHTTYPE  DHT22
+#define DHTPIN      27
+#define DHT_PWR_PIN 26 // Optional: wire DHT22 VCC here for automatic hard power-cycle on latch-up
+#define DHTTYPE     DHT22
 
 // DS1307 RTC module, over I2C. These are the ESP32's default I2C pins --
 // also what's silkscreened "21"/"22" on most DevKitV1 boards -- so wiring
@@ -1742,8 +1743,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.15.1"
-#define FW_BUILD   11
+#define FW_VERSION "3.15.2"
+#define FW_BUILD   12
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -3702,6 +3703,36 @@ void drainQueue(int maxCount) {
 // session control's writes always take priority, so if that happened this
 // just leaves the pin alone rather than forcing it off underneath whatever
 // session control has since set it to.
+uint8_t dhtConsecFailCycles = 0;
+
+// Recovers a latched/stale DHT22 without needing a physical button reboot:
+// 1) Power-cycles DHT_PWR_PIN (GPIO 26) if DHT22 VCC is wired there (1.5s OFF -> ON)
+// 2) Releases DHTPIN high-Z (like a hardware reset), sends a 25ms wake/abort LOW pulse,
+//    waits 2.5s idle HIGH (datasheet >2s recovery), and re-runs dht.begin().
+static void recoverDht22Bus(bool hardPowerCycle) {
+  Serial.println("[DHT22] Running bus recovery" + String(hardPowerCycle ? " (+ GPIO26 power-cycle)" : "") + "...");
+  pinMode(DHTPIN, INPUT); // high-Z release (prevents back-powering sensor through DATA pin)
+  if (hardPowerCycle) {
+    pinMode(DHT_PWR_PIN, OUTPUT);
+    digitalWrite(DHT_PWR_PIN, LOW);
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    digitalWrite(DHT_PWR_PIN, HIGH);
+    vTaskDelay(pdMS_TO_TICKS(2200));
+  } else {
+    vTaskDelay(pdMS_TO_TICKS(500));
+    pinMode(DHTPIN, OUTPUT);
+    digitalWrite(DHTPIN, LOW);
+    vTaskDelay(pdMS_TO_TICKS(25));
+    pinMode(DHTPIN, INPUT_PULLUP);
+    vTaskDelay(pdMS_TO_TICKS(2500));
+  }
+  pinMode(DHT_PWR_PIN, OUTPUT);
+  digitalWrite(DHT_PWR_PIN, HIGH);
+  pinMode(DHTPIN, INPUT);
+  delay(150);
+  dht.begin();
+}
+
 bool handleReadingCycle() {
   bool litForThisCycle = ledAvailableForStatus();
   if (litForThisCycle) digitalWrite(LED_PIN, HIGH);
@@ -3722,9 +3753,24 @@ bool handleReadingCycle() {
   }
 
   if (!validRead) {
-    Serial.println("DHT22 read failed or out-of-range after 3 attempts");
-    if (litForThisCycle && ledAvailableForStatus()) digitalWrite(LED_PIN, LOW);
-    return false;
+    dhtConsecFailCycles++;
+    Serial.println("DHT22 read failed after 3 attempts (consec fail #" + String(dhtConsecFailCycles) + ")");
+    // Attempt automatic 1-wire bus recovery + GPIO26 power-cycle, then one fresh uncached retry
+    recoverDht22Bus(dhtConsecFailCycles >= 2);
+    temp = dht.readTemperature(false, true);
+    hum  = dht.readHumidity(true);
+    if (isfinite(temp) && isfinite(hum) &&
+        temp >= -40.0f && temp <= 80.0f &&
+        hum >= 0.0f && hum <= 100.0f) {
+      validRead = true;
+      dhtConsecFailCycles = 0;
+      Serial.println("[DHT22] Recovery succeeded! Live: " + String(temp, 1) + "C / " + String(hum, 1) + "%");
+    } else {
+      if (litForThisCycle && ledAvailableForStatus()) digitalWrite(LED_PIN, LOW);
+      return false;
+    }
+  } else {
+    dhtConsecFailCycles = 0;
   }
 
   // Slope & 3-sample median glitch guard: catches DHT22 1-bit shift drops (e.g. 21.7C -> 10.8C)
