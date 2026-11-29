@@ -1742,8 +1742,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.15.0"
-#define FW_BUILD   10
+#define FW_VERSION "3.15.1"
+#define FW_BUILD   11
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -3877,48 +3877,130 @@ static void i2cRecoverBus(int& sdaIdleOut, int& sclIdleOut) {
   sclIdleOut = digitalRead(RTC_SCL_PIN);
 }
 
-// Minimal open-drain bit-bang ACK probe at ~50 kHz for 7-bit I2C address.
-// Isolates hardware/wiring issues from ESP32 Wire driver timeouts.
-static bool i2cBitBangProbe(uint8_t addr7) {
+// Minimal open-drain bit-bang I2C driver (~25 kHz) for DS1307 fallback when ESP32
+// Arduino Core 3.x hardware Wire returns err 4 despite valid ACK (bbAck=1).
+bool rtcUseBitBang = false;
+
+static inline void bbDelay() { delayMicroseconds(15); }
+static void bbInitPins() {
   Wire.end();
   pinMode(RTC_SDA_PIN, OUTPUT_OPEN_DRAIN);
   pinMode(RTC_SCL_PIN, OUTPUT_OPEN_DRAIN);
   digitalWrite(RTC_SDA_PIN, HIGH);
   digitalWrite(RTC_SCL_PIN, HIGH);
-  delayMicroseconds(20);
-  // START
-  digitalWrite(RTC_SDA_PIN, LOW);  delayMicroseconds(10);
-  digitalWrite(RTC_SCL_PIN, LOW);  delayMicroseconds(10);
-  uint8_t b = (uint8_t)(addr7 << 1); // write bit = 0
+  bbDelay();
+}
+static void bbStart() {
+  digitalWrite(RTC_SDA_PIN, HIGH);
+  digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
+  digitalWrite(RTC_SDA_PIN, LOW);  bbDelay();
+  digitalWrite(RTC_SCL_PIN, LOW);  bbDelay();
+}
+static void bbStop() {
+  digitalWrite(RTC_SDA_PIN, LOW);  bbDelay();
+  digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
+  digitalWrite(RTC_SDA_PIN, HIGH); bbDelay();
+}
+static bool bbWriteByte(uint8_t b) {
   for (int i = 7; i >= 0; i--) {
     digitalWrite(RTC_SDA_PIN, (b & (1 << i)) ? HIGH : LOW);
-    delayMicroseconds(10);
-    digitalWrite(RTC_SCL_PIN, HIGH); delayMicroseconds(10);
-    digitalWrite(RTC_SCL_PIN, LOW);  delayMicroseconds(10);
+    bbDelay();
+    digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
+    digitalWrite(RTC_SCL_PIN, LOW);  bbDelay();
   }
-  // Release SDA & clock 9th bit for ACK
-  digitalWrite(RTC_SDA_PIN, HIGH); delayMicroseconds(10);
-  digitalWrite(RTC_SCL_PIN, HIGH); delayMicroseconds(10);
+  digitalWrite(RTC_SDA_PIN, HIGH); bbDelay(); // release SDA for ACK
+  digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
   bool ack = (digitalRead(RTC_SDA_PIN) == LOW);
-  digitalWrite(RTC_SCL_PIN, LOW);  delayMicroseconds(10);
-  // STOP
-  digitalWrite(RTC_SDA_PIN, LOW);  delayMicroseconds(10);
-  digitalWrite(RTC_SCL_PIN, HIGH); delayMicroseconds(10);
-  digitalWrite(RTC_SDA_PIN, HIGH); delayMicroseconds(10);
+  digitalWrite(RTC_SCL_PIN, LOW);  bbDelay();
   return ack;
 }
+static uint8_t bbReadByte(bool sendAck) {
+  uint8_t b = 0;
+  digitalWrite(RTC_SDA_PIN, HIGH); // release SDA
+  for (int i = 7; i >= 0; i--) {
+    bbDelay();
+    digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
+    if (digitalRead(RTC_SDA_PIN) == HIGH) b |= (1 << i);
+    digitalWrite(RTC_SCL_PIN, LOW);
+  }
+  digitalWrite(RTC_SDA_PIN, sendAck ? LOW : HIGH); bbDelay();
+  digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
+  digitalWrite(RTC_SCL_PIN, LOW);  bbDelay();
+  digitalWrite(RTC_SDA_PIN, HIGH);
+  return b;
+}
+static bool i2cBitBangProbe(uint8_t addr7) {
+  bbInitPins();
+  bbStart();
+  bool ack = bbWriteByte((uint8_t)(addr7 << 1));
+  bbStop();
+  return ack;
+}
+static bool bbReadRegs7(uint8_t out[7]) {
+  bbInitPins();
+  bbStart();
+  if (!bbWriteByte((uint8_t)(DS1307_I2C_ADDR << 1))) { bbStop(); return false; }
+  if (!bbWriteByte(0x00)) { bbStop(); return false; }
+  bbStop();
+  delayMicroseconds(40);
+  bbStart();
+  if (!bbWriteByte((uint8_t)((DS1307_I2C_ADDR << 1) | 1))) { bbStop(); return false; }
+  for (int i = 0; i < 7; i++) out[i] = bbReadByte(i < 6);
+  bbStop();
+  return true;
+}
+static bool bbWriteRegs7(const uint8_t in[7]) {
+  bbInitPins();
+  bbStart();
+  if (!bbWriteByte((uint8_t)(DS1307_I2C_ADDR << 1))) { bbStop(); return false; }
+  if (!bbWriteByte(0x00)) { bbStop(); return false; }
+  for (int i = 0; i < 7; i++) {
+    if (!bbWriteByte(in[i])) { bbStop(); return false; }
+  }
+  bbStop();
+  return true;
+}
 
-// Bus-recovery + Wire.begin() with 100 kHz primary & 50 kHz fallback for DS1307.
-// Uses a 1-byte register probe (0x00) instead of a 0-byte write (avoids ESP32 Wire
-// 0-byte timeout bugs) and records external pull-up state + bit-bang ACK on failure.
+static bool rtcReadRegs7Locked(uint8_t out[7]) {
+  if (rtcUseBitBang) return bbReadRegs7(out);
+  Wire.beginTransmission(DS1307_I2C_ADDR);
+  Wire.write((uint8_t)0x00);
+  if (Wire.endTransmission(true) == 0 && Wire.requestFrom((uint8_t)DS1307_I2C_ADDR, (uint8_t)7) == 7) {
+    for (int i = 0; i < 7; i++) out[i] = Wire.read();
+    return true;
+  }
+  // Auto-fallback to bit-bang I2C if hardware Wire fails transiently
+  if (bbReadRegs7(out)) {
+    rtcUseBitBang = true;
+    return true;
+  }
+  return false;
+}
+
+static bool rtcWriteRegs7Locked(const uint8_t in[7]) {
+  if (rtcUseBitBang) return bbWriteRegs7(in);
+  Wire.beginTransmission(DS1307_I2C_ADDR);
+  Wire.write((uint8_t)0x00);
+  for (int i = 0; i < 7; i++) Wire.write(in[i]);
+  if (Wire.endTransmission(true) == 0) return true;
+  if (bbWriteRegs7(in)) {
+    rtcUseBitBang = true;
+    return true;
+  }
+  return false;
+}
+
+// Bus-recovery + Wire.begin() with 100/50/20 kHz tiers + automatic software bit-bang
+// I2C fallback when hardware Wire returns err 4 on DS1307 modules.
 bool rtcBegin() {
   if (i2cMutex != NULL && xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
 
   int sdaIdle = 1, sclIdle = 1;
   uint8_t err = 4;
-  const uint32_t freqs[2] = { 100000UL, 50000UL };
+  rtcUseBitBang = false;
+  const uint32_t freqs[3] = { 100000UL, 50000UL, 20000UL };
 
-  // Check raw pin levels WITHOUT internal pull-up to detect missing external pull-ups
+  // Check raw pin levels WITHOUT internal pull-up to detect external pull-ups
   Wire.end();
   pinMode(RTC_SDA_PIN, INPUT);
   pinMode(RTC_SCL_PIN, INPUT);
@@ -3926,42 +4008,53 @@ bool rtcBegin() {
   int extSda = digitalRead(RTC_SDA_PIN);
   int extScl = digitalRead(RTC_SCL_PIN);
 
-  for (int f = 0; f < 2; f++) {
+  for (int f = 0; f < 3; f++) {
     i2cRecoverBus(sdaIdle, sclIdle);
     Wire.begin(RTC_SDA_PIN, RTC_SCL_PIN, freqs[f]);
-    Wire.setTimeOut(50);
-    delay(40);
+    Wire.setTimeOut(80);
+    delay(60);
 
     for (int attempt = 0; attempt < 3; attempt++) {
       Wire.beginTransmission(DS1307_I2C_ADDR);
-      Wire.write((uint8_t)0x00); // 1-byte register pointer probe (more reliable than 0-byte write)
+      Wire.write((uint8_t)0x00);
       err = Wire.endTransmission(true);
       if (err == 0) break;
-      delay(25);
+      delay(30);
     }
     if (err == 0) break;
   }
 
   bool ok = (err == 0);
-  if (!ok) {
-    String found = "";
-    if (sdaIdle == HIGH && sclIdle == HIGH && err != 5) {
-      for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
-        Wire.beginTransmission(addr);
-        if (Wire.endTransmission(true) == 0) {
-          if (found.length() > 0) found += ",";
-          found += "0x";
-          if (addr < 16) found += "0";
-          found += String(addr, HEX);
+  if (ok) {
+    rtcDiag = "hw-i2c OK";
+  } else {
+    // Hardware Wire failed (e.g. err 4 on ESP32 IDF 5.x + TinyRTC) — try software bit-bang I2C!
+    uint8_t regs[7] = {0};
+    if (bbReadRegs7(regs)) {
+      rtcUseBitBang = true;
+      ok = true;
+      rtcDiag = "sw-i2c OK (hw err " + String(err) + ")";
+    } else {
+      String found = "";
+      Wire.begin(RTC_SDA_PIN, RTC_SCL_PIN, 50000UL);
+      Wire.setTimeOut(50);
+      if (sdaIdle == HIGH && sclIdle == HIGH && err != 5) {
+        for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
+          Wire.beginTransmission(addr);
+          if (Wire.endTransmission(true) == 0) {
+            if (found.length() > 0) found += ",";
+            found += "0x";
+            if (addr < 16) found += "0";
+            found += String(addr, HEX);
+          }
         }
       }
+      bool bbAck = i2cBitBangProbe(DS1307_I2C_ADDR);
+      Wire.begin(RTC_SDA_PIN, RTC_SCL_PIN, 100000UL);
+      Wire.setTimeOut(50);
+      rtcDiag = "I2C err " + String(err) + " at 0x68 (extPU=" + String(extSda) + "/" + String(extScl) +
+                " bbAck=" + String(bbAck ? 1 : 0) + "); bus: " + (found.length() ? found : "empty");
     }
-    bool bbAck = i2cBitBangProbe(DS1307_I2C_ADDR);
-    // Restore Wire peripheral after bit-bang check
-    Wire.begin(RTC_SDA_PIN, RTC_SCL_PIN, 100000UL);
-    Wire.setTimeOut(50);
-    rtcDiag = "I2C err " + String(err) + " at 0x68 (extPU=" + String(extSda) + "/" + String(extScl) +
-              " bbAck=" + String(bbAck ? 1 : 0) + "); bus: " + (found.length() ? found : "empty");
   }
   if (i2cMutex != NULL) xSemaphoreGive(i2cMutex);
   return ok;
@@ -3970,20 +4063,14 @@ bool rtcBegin() {
 bool rtcHasValidTime() {
   if (i2cMutex != NULL && xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
   bool valid = false;
-  Wire.beginTransmission(DS1307_I2C_ADDR);
-  Wire.write((uint8_t)0x00);
-  // Use STOP (true) instead of repeated-start (false): ESP32 Core 3.x / IDF 5.5
-  // I2C driver frequently fails repeated-start reads on DS1307 modules.
-  uint8_t txErr = Wire.endTransmission(true);
-  int got = (txErr == 0) ? Wire.requestFrom((uint8_t)DS1307_I2C_ADDR, (uint8_t)7) : 0;
-  if (txErr == 0 && got == 7) {
-    uint8_t rawSec   = Wire.read();
-    uint8_t rawMin   = Wire.read();
-    uint8_t rawHour  = Wire.read();
-    Wire.read(); // dow
-    uint8_t rawDate  = Wire.read();
-    uint8_t rawMonth = Wire.read();
-    uint8_t rawYear  = Wire.read();
+  uint8_t regs[7] = {0};
+  if (rtcReadRegs7Locked(regs)) {
+    uint8_t rawSec   = regs[0];
+    uint8_t rawMin   = regs[1];
+    uint8_t rawHour  = regs[2];
+    uint8_t rawDate  = regs[4];
+    uint8_t rawMonth = regs[5];
+    uint8_t rawYear  = regs[6];
     bool oscRunning  = (rawSec & 0x80) == 0;
     int sec          = bcdToDec(rawSec & 0x7F);
     int minute       = bcdToDec(rawMin & 0x7F);
@@ -3996,9 +4083,10 @@ bool rtcHasValidTime() {
     valid = oscRunning && (year2000 >= 2021 && year2000 <= 2099) &&
             (month >= 1 && month <= 12) && (day >= 1 && day <= 31) &&
             (hour >= 0 && hour <= 23) && (minute >= 0 && minute <= 59) && (sec >= 0 && sec <= 59);
-    rtcDiag = String(year2000) + "-" + String(month) + "-" + String(day) + (oscRunning ? "" : " (CH halted)");
+    rtcDiag = String(year2000) + "-" + String(month) + "-" + String(day) +
+              (oscRunning ? "" : " (CH halted)") + (rtcUseBitBang ? " [sw-i2c]" : "");
   } else {
-    rtcDiag = "read failed (txErr=" + String(txErr) + ", got=" + String(got) + ")";
+    rtcDiag = "read failed (" + String(rtcUseBitBang ? "sw-i2c" : "hw-i2c") + ")";
   }
   if (i2cMutex != NULL) xSemaphoreGive(i2cMutex);
   return valid;
@@ -4017,25 +4105,16 @@ static time_t utcCivilToEpoch(int y, int m, int d, int hh, int mm, int ss) {
 time_t rtcGetEpoch() {
   if (i2cMutex != NULL && xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) != pdTRUE) return 0;
   time_t result = 0;
-  Wire.beginTransmission(DS1307_I2C_ADDR);
-  Wire.write((uint8_t)0x00);
-  if (Wire.endTransmission(true) == 0 && Wire.requestFrom((uint8_t)DS1307_I2C_ADDR, (uint8_t)7) == 7) {
-    uint8_t rawSec   = Wire.read();
-    uint8_t rawMin   = Wire.read();
-    uint8_t rawHour  = Wire.read();
-    Wire.read(); // day-of-week register
-    uint8_t rawDate  = Wire.read();
-    uint8_t rawMonth = Wire.read();
-    uint8_t rawYear  = Wire.read();
-
-    int sec   = bcdToDec(rawSec & 0x7F);
-    int min   = bcdToDec(rawMin & 0x7F);
-    int hour  = (rawHour & 0x40)
-      ? ((bcdToDec(rawHour & 0x1F) % 12) + ((rawHour & 0x20) ? 12 : 0))
-      : bcdToDec(rawHour & 0x3F);
-    int day   = bcdToDec(rawDate & 0x3F);
-    int month = bcdToDec(rawMonth & 0x1F);
-    int year  = 2000 + bcdToDec(rawYear);
+  uint8_t regs[7] = {0};
+  if (rtcReadRegs7Locked(regs)) {
+    int sec   = bcdToDec(regs[0] & 0x7F);
+    int min   = bcdToDec(regs[1] & 0x7F);
+    int hour  = (regs[2] & 0x40)
+      ? ((bcdToDec(regs[2] & 0x1F) % 12) + ((regs[2] & 0x20) ? 12 : 0))
+      : bcdToDec(regs[2] & 0x3F);
+    int day   = bcdToDec(regs[4] & 0x3F);
+    int month = bcdToDec(regs[5] & 0x1F);
+    int year  = 2000 + bcdToDec(regs[6]);
     if (year >= 2021 && year <= 2099 && month >= 1 && month <= 12 &&
         day >= 1 && day <= 31 && hour >= 0 && hour <= 23 &&
         min >= 0 && min <= 59 && sec >= 0 && sec <= 59) {
@@ -4050,17 +4129,17 @@ bool rtcSetEpoch(time_t epoch) {
   struct tm t;
   gmtime_r(&epoch, &t);
 
+  uint8_t regs[7];
+  regs[0] = (uint8_t)(decToBcd(t.tm_sec) & 0x7F);  // clear CH bit so oscillator runs
+  regs[1] = decToBcd(t.tm_min);
+  regs[2] = (uint8_t)(decToBcd(t.tm_hour) & 0x3F); // 24-hour mode
+  regs[3] = decToBcd(t.tm_wday == 0 ? 7 : t.tm_wday);
+  regs[4] = decToBcd(t.tm_mday);
+  regs[5] = decToBcd(t.tm_mon + 1);
+  regs[6] = decToBcd(t.tm_year - 100);
+
   if (i2cMutex != NULL && xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
-  Wire.beginTransmission(DS1307_I2C_ADDR);
-  Wire.write((uint8_t)0x00);
-  Wire.write((uint8_t)(decToBcd(t.tm_sec) & 0x7F));  // clear CH bit so oscillator runs
-  Wire.write(decToBcd(t.tm_min));
-  Wire.write((uint8_t)(decToBcd(t.tm_hour) & 0x3F)); // 24-hour mode
-  Wire.write(decToBcd(t.tm_wday == 0 ? 7 : t.tm_wday));
-  Wire.write(decToBcd(t.tm_mday));
-  Wire.write(decToBcd(t.tm_mon + 1));
-  Wire.write(decToBcd(t.tm_year - 100));
-  bool ok = (Wire.endTransmission(true) == 0);
+  bool ok = rtcWriteRegs7Locked(regs);
   if (i2cMutex != NULL) xSemaphoreGive(i2cMutex);
   return ok;
 }
