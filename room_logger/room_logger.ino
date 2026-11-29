@@ -1743,8 +1743,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.15.2"
-#define FW_BUILD   12
+#define FW_VERSION "3.15.3"
+#define FW_BUILD   13
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -3948,27 +3948,35 @@ static void bbStop() {
   digitalWrite(RTC_SDA_PIN, HIGH); bbDelay();
 }
 static bool bbWriteByte(uint8_t b) {
+  pinMode(RTC_SDA_PIN, OUTPUT_OPEN_DRAIN);
   for (int i = 7; i >= 0; i--) {
     digitalWrite(RTC_SDA_PIN, (b & (1 << i)) ? HIGH : LOW);
     bbDelay();
     digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
     digitalWrite(RTC_SCL_PIN, LOW);  bbDelay();
   }
-  digitalWrite(RTC_SDA_PIN, HIGH); bbDelay(); // release SDA for ACK
+  // Explicitly switch SDA to INPUT_PULLUP so ESP32 Core 3.x reads the true bus level for ACK
+  digitalWrite(RTC_SDA_PIN, HIGH);
+  pinMode(RTC_SDA_PIN, INPUT_PULLUP);
+  bbDelay();
   digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
   bool ack = (digitalRead(RTC_SDA_PIN) == LOW);
   digitalWrite(RTC_SCL_PIN, LOW);  bbDelay();
+  pinMode(RTC_SDA_PIN, OUTPUT_OPEN_DRAIN);
+  digitalWrite(RTC_SDA_PIN, HIGH);
   return ack;
 }
 static uint8_t bbReadByte(bool sendAck) {
   uint8_t b = 0;
-  digitalWrite(RTC_SDA_PIN, HIGH); // release SDA
+  digitalWrite(RTC_SDA_PIN, HIGH);
+  pinMode(RTC_SDA_PIN, INPUT_PULLUP);
   for (int i = 7; i >= 0; i--) {
     bbDelay();
     digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
     if (digitalRead(RTC_SDA_PIN) == HIGH) b |= (1 << i);
     digitalWrite(RTC_SCL_PIN, LOW);
   }
+  pinMode(RTC_SDA_PIN, OUTPUT_OPEN_DRAIN);
   digitalWrite(RTC_SDA_PIN, sendAck ? LOW : HIGH); bbDelay();
   digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
   digitalWrite(RTC_SCL_PIN, LOW);  bbDelay();
@@ -3982,17 +3990,18 @@ static bool i2cBitBangProbe(uint8_t addr7) {
   bbStop();
   return ack;
 }
-static bool bbReadRegs7(uint8_t out[7]) {
+static bool bbReadRegs7(uint8_t out[7], const char** failStepOut = nullptr) {
   bbInitPins();
   bbStart();
-  if (!bbWriteByte((uint8_t)(DS1307_I2C_ADDR << 1))) { bbStop(); return false; }
-  if (!bbWriteByte(0x00)) { bbStop(); return false; }
+  if (!bbWriteByte((uint8_t)(DS1307_I2C_ADDR << 1))) { bbStop(); if (failStepOut) *failStepOut = "addrW-NACK"; return false; }
+  if (!bbWriteByte(0x00)) { bbStop(); if (failStepOut) *failStepOut = "reg00-NACK"; return false; }
   bbStop();
-  delayMicroseconds(40);
+  delayMicroseconds(50);
   bbStart();
-  if (!bbWriteByte((uint8_t)((DS1307_I2C_ADDR << 1) | 1))) { bbStop(); return false; }
+  if (!bbWriteByte((uint8_t)((DS1307_I2C_ADDR << 1) | 1))) { bbStop(); if (failStepOut) *failStepOut = "addrR-NACK"; return false; }
   for (int i = 0; i < 7; i++) out[i] = bbReadByte(i < 6);
   bbStop();
+  if (failStepOut) *failStepOut = "OK";
   return true;
 }
 static bool bbWriteRegs7(const uint8_t in[7]) {
@@ -4015,7 +4024,6 @@ static bool rtcReadRegs7Locked(uint8_t out[7]) {
     for (int i = 0; i < 7; i++) out[i] = Wire.read();
     return true;
   }
-  // Auto-fallback to bit-bang I2C if hardware Wire fails transiently
   if (bbReadRegs7(out)) {
     rtcUseBitBang = true;
     return true;
@@ -4043,10 +4051,10 @@ bool rtcBegin() {
 
   int sdaIdle = 1, sclIdle = 1;
   uint8_t err = 4;
+  uint32_t okFreq = 0;
   rtcUseBitBang = false;
   const uint32_t freqs[3] = { 100000UL, 50000UL, 20000UL };
 
-  // Check raw pin levels WITHOUT internal pull-up to detect external pull-ups
   Wire.end();
   pinMode(RTC_SDA_PIN, INPUT);
   pinMode(RTC_SCL_PIN, INPUT);
@@ -4064,7 +4072,7 @@ bool rtcBegin() {
       Wire.beginTransmission(DS1307_I2C_ADDR);
       Wire.write((uint8_t)0x00);
       err = Wire.endTransmission(true);
-      if (err == 0) break;
+      if (err == 0) { okFreq = freqs[f]; break; }
       delay(30);
     }
     if (err == 0) break;
@@ -4072,14 +4080,14 @@ bool rtcBegin() {
 
   bool ok = (err == 0);
   if (ok) {
-    rtcDiag = "hw-i2c OK";
+    rtcDiag = "hw-i2c OK @ " + String(okFreq / 1000UL) + "kHz";
   } else {
-    // Hardware Wire failed (e.g. err 4 on ESP32 IDF 5.x + TinyRTC) — try software bit-bang I2C!
+    const char* bbStep = "unknown";
     uint8_t regs[7] = {0};
-    if (bbReadRegs7(regs)) {
+    if (bbReadRegs7(regs, &bbStep)) {
       rtcUseBitBang = true;
       ok = true;
-      rtcDiag = "sw-i2c OK (hw err " + String(err) + ")";
+      rtcDiag = "auto-fixed via sw-i2c (after hw 100/50/20k err " + String(err) + ")";
     } else {
       String found = "";
       Wire.begin(RTC_SDA_PIN, RTC_SCL_PIN, 50000UL);
@@ -4098,8 +4106,10 @@ bool rtcBegin() {
       bool bbAck = i2cBitBangProbe(DS1307_I2C_ADDR);
       Wire.begin(RTC_SDA_PIN, RTC_SCL_PIN, 100000UL);
       Wire.setTimeOut(50);
-      rtcDiag = "I2C err " + String(err) + " at 0x68 (extPU=" + String(extSda) + "/" + String(extScl) +
-                " bbAck=" + String(bbAck ? 1 : 0) + "); bus: " + (found.length() ? found : "empty");
+      rtcDiag = "tried bus-reset + hw 100/50/20k (err " + String(err) + ") + sw-i2c (" + String(bbStep) +
+                ", extPU=" + String(extSda) + "/" + String(extScl) + " bbAck=" + String(bbAck ? 1 : 0) +
+                "); bus: " + (found.length() ? found : "empty") +
+                (found.indexOf("0x68") >= 0 ? " — check TinyRTC VCC is on 5V/VIN (DS1307 blocks I2C at 3.3V)" : "");
     }
   }
   if (i2cMutex != NULL) xSemaphoreGive(i2cMutex);
