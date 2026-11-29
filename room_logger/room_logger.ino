@@ -1743,8 +1743,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.15.3"
-#define FW_BUILD   13
+#define FW_VERSION "3.15.4"
+#define FW_BUILD   14
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -4084,9 +4084,15 @@ bool rtcBegin() {
   } else {
     const char* bbStep = "unknown";
     uint8_t regs[7] = {0};
-    if (bbReadRegs7(regs, &bbStep)) {
+    // Give bus 150ms + clean recovery before trying sw-i2c (3 retries)
+    i2cRecoverBus(sdaIdle, sclIdle);
+    delay(150);
+    for (int r = 0; r < 3; r++) {
+      if (bbReadRegs7(regs, &bbStep)) { ok = true; break; }
+      delay(60);
+    }
+    if (ok) {
       rtcUseBitBang = true;
-      ok = true;
       rtcDiag = "auto-fixed via sw-i2c (after hw 100/50/20k err " + String(err) + ")";
     } else {
       String found = "";
@@ -4104,12 +4110,23 @@ bool rtcBegin() {
         }
       }
       bool bbAck = i2cBitBangProbe(DS1307_I2C_ADDR);
-      Wire.begin(RTC_SDA_PIN, RTC_SCL_PIN, 100000UL);
-      Wire.setTimeOut(50);
-      rtcDiag = "tried bus-reset + hw 100/50/20k (err " + String(err) + ") + sw-i2c (" + String(bbStep) +
-                ", extPU=" + String(extSda) + "/" + String(extScl) + " bbAck=" + String(bbAck ? 1 : 0) +
-                "); bus: " + (found.length() ? found : "empty") +
-                (found.indexOf("0x68") >= 0 ? " — check TinyRTC VCC is on 5V/VIN (DS1307 blocks I2C at 3.3V)" : "");
+      // If bus scan woke 0x68 (bbAck=1), immediately retry reading the 7 registers now!
+      if (bbAck) {
+        delay(30);
+        if (bbReadRegs7(regs, &bbStep)) {
+          rtcUseBitBang = true;
+          ok = true;
+          rtcDiag = "auto-fixed via sw-i2c after bus-wake (hw err " + String(err) + ")";
+        }
+      }
+      if (!ok) {
+        Wire.begin(RTC_SDA_PIN, RTC_SCL_PIN, 100000UL);
+        Wire.setTimeOut(50);
+        rtcDiag = "tried bus-reset + hw 100/50/20k (err " + String(err) + ") + sw-i2c (" + String(bbStep) +
+                  ", extPU=" + String(extSda) + "/" + String(extScl) + " bbAck=" + String(bbAck ? 1 : 0) +
+                  "); bus: " + (found.length() ? found : "empty") +
+                  (found.indexOf("0x68") >= 0 ? " — DS1307 VCC must be 5V/VIN (blocks I2C at 3.3V)" : "");
+      }
     }
   }
   if (i2cMutex != NULL) xSemaphoreGive(i2cMutex);
