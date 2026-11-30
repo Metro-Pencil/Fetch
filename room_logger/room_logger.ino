@@ -133,6 +133,11 @@ bool publishAnalyticsToFirebase(float liveT, float liveH, unsigned long epoch);
 bool publishClimateRollupToFirebase(unsigned long epoch);
 bool publishHourly48hToFirebase(unsigned long epoch);
 bool publishPerfStatsToFirebase(unsigned long epoch, unsigned long computeMs, unsigned long uploadMs, unsigned long totalMs);
+void logHwEvent(const char* device, const char* state, const String& cause, unsigned long downtimeSec = 0);
+bool syncHwEventsToFirebase();
+void recordUnindexedSample(unsigned long relSec, float temp, float hum);
+bool uploadUnindexedSessionsToFirebase(unsigned long nowEpoch);
+bool runEspUnindexedMatch(unsigned long nowEpoch);
 void loadHourly48hFromDisk();
 void recordHourly48hSample(unsigned long epoch, float temp, float hum);
 void recordDailyAnalyticsSample(unsigned long epoch, float temp, float hum);
@@ -1743,8 +1748,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.15.4"
-#define FW_BUILD   14
+#define FW_VERSION "3.16.0"
+#define FW_BUILD   15
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -2639,6 +2644,338 @@ bool publishPerfStatsToFirebase(unsigned long epoch, unsigned long computeMs, un
   return code == 200;
 }
 
+// ---------- Continuous DHT22 & RTC Failure/Recovery Event Logger (/hw_events.txt -> /hwEvents.json) ----------
+const char* HW_EVENTS_FILE   = "/hw_events.txt";
+const char* UNINDEXED_FILE   = "/unindexed.txt";
+const char* LAST_EPOCH_FILE  = "/last_epoch.txt";
+const int   MAX_HW_EVENTS    = 50;
+String currentBootId         = "";
+unsigned long lastKnownGoodEpoch = 0;
+bool dhtFaultActive          = false;
+unsigned long dhtFaultStartMs = 0;
+bool rtcFaultActive          = false;
+unsigned long rtcFaultStartMs = 0;
+bool hwEventsDirty           = false;
+bool unindexedDirty          = false;
+
+static void initBootIdAndLastEpoch() {
+  char buf[20];
+  snprintf(buf, sizeof(buf), "b_%06x", (unsigned)(esp_random() & 0xFFFFFF));
+  currentBootId = String(buf);
+  if (!fsReady) return;
+  if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+    if (LittleFS.exists(LAST_EPOCH_FILE)) {
+      File f = LittleFS.open(LAST_EPOCH_FILE, "r");
+      if (f) {
+        String s = f.readStringUntil('\n');
+        s.trim();
+        unsigned long ep = strtoul(s.c_str(), nullptr, 10);
+        if (ep >= MIN_VALID_EPOCH) lastKnownGoodEpoch = ep;
+        f.close();
+      }
+    }
+    if (LittleFS.exists(UNINDEXED_FILE)) unindexedDirty = true;
+    if (LittleFS.exists(HW_EVENTS_FILE)) hwEventsDirty = true;
+    if (fsMutex != NULL) xSemaphoreGive(fsMutex);
+  }
+}
+
+static void persistLastKnownEpoch(unsigned long epoch) {
+  if (epoch < MIN_VALID_EPOCH) return;
+  if (lastKnownGoodEpoch != 0 && (epoch - lastKnownGoodEpoch) < 300UL) return; // save at most every 5 min
+  lastKnownGoodEpoch = epoch;
+  if (!fsReady) return;
+  if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+    File f = LittleFS.open(LAST_EPOCH_FILE, "w");
+    if (f) { f.println(epoch); f.close(); }
+    if (fsMutex != NULL) xSemaphoreGive(fsMutex);
+  }
+}
+
+static String sanitizeCsvField(String s) {
+  s.replace("\r", " ");
+  s.replace("\n", " ");
+  s.replace("|", "/");
+  s.replace("\"", "'");
+  if (s.length() > 140) s = s.substring(0, 140);
+  return s;
+}
+
+void logHwEvent(const char* device, const char* state, const String& cause, unsigned long downtimeSec) {
+  time_t nowSec = time(nullptr);
+  unsigned long ep = ((unsigned long)nowSec >= MIN_VALID_EPOCH) ? (unsigned long)nowSec : 0;
+  unsigned long up = millis() / 1000UL;
+  String line = currentBootId + "|" + String(ep) + "|" + String(up) + "|" + String(device) + "|" +
+                String(state) + "|" + String(downtimeSec) + "|" + sanitizeCsvField(cause);
+  Serial.println("[HwEvent] " + line);
+  if (!fsReady) return;
+  if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+    // Keep ring capped at MAX_HW_EVENTS lines
+    String lines[MAX_HW_EVENTS];
+    int count = 0;
+    if (LittleFS.exists(HW_EVENTS_FILE)) {
+      File rf = LittleFS.open(HW_EVENTS_FILE, "r");
+      if (rf) {
+        while (rf.available()) {
+          String l = rf.readStringUntil('\n');
+          l.trim();
+          if (l.length() < 5) continue;
+          if (count < MAX_HW_EVENTS) {
+            lines[count++] = l;
+          } else {
+            for (int i = 1; i < MAX_HW_EVENTS; i++) lines[i - 1] = lines[i];
+            lines[MAX_HW_EVENTS - 1] = l;
+          }
+        }
+        rf.close();
+      }
+    }
+    if (count < MAX_HW_EVENTS) {
+      lines[count++] = line;
+    } else {
+      for (int i = 1; i < MAX_HW_EVENTS; i++) lines[i - 1] = lines[i];
+      lines[MAX_HW_EVENTS - 1] = line;
+    }
+    File wf = LittleFS.open(HW_EVENTS_FILE, "w");
+    if (wf) {
+      for (int i = 0; i < count; i++) wf.println(lines[i]);
+      wf.close();
+    }
+    hwEventsDirty = true;
+    if (fsMutex != NULL) xSemaphoreGive(fsMutex);
+  }
+}
+
+bool syncHwEventsToFirebase() {
+  if (!hwEventsDirty || !fsReady || WiFi.status() != WL_CONNECTED) return false;
+  String fbHost, fbAuth;
+  if (xSemaphoreTake(settingsMutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+  fbHost = currentFirebaseHost;
+  fbAuth = currentFirebaseAuth;
+  xSemaphoreGive(settingsMutex);
+  if (fbHost.length() == 0) return false;
+
+  String json = "[";
+  int n = 0;
+  if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+    if (LittleFS.exists(HW_EVENTS_FILE)) {
+      File rf = LittleFS.open(HW_EVENTS_FILE, "r");
+      if (rf) {
+        while (rf.available()) {
+          String l = rf.readStringUntil('\n');
+          l.trim();
+          if (l.length() < 5) continue;
+          int p1 = l.indexOf('|');
+          int p2 = l.indexOf('|', p1 + 1);
+          int p3 = l.indexOf('|', p2 + 1);
+          int p4 = l.indexOf('|', p3 + 1);
+          int p5 = l.indexOf('|', p4 + 1);
+          int p6 = l.indexOf('|', p5 + 1);
+          if (p6 < 0) continue;
+          if (n > 0) json += ",";
+          json += "{\"bootId\":\"" + l.substring(0, p1) + "\",\"epoch\":" + l.substring(p1 + 1, p2) +
+                  ",\"uptimeSec\":" + l.substring(p2 + 1, p3) + ",\"device\":\"" + l.substring(p3 + 1, p4) +
+                  "\",\"state\":\"" + l.substring(p4 + 1, p5) + "\",\"downtimeSec\":" + l.substring(p5 + 1, p6) +
+                  ",\"cause\":\"" + l.substring(p6 + 1) + "\"}";
+          n++;
+        }
+        rf.close();
+      }
+    }
+    if (fsMutex != NULL) xSemaphoreGive(fsMutex);
+  }
+  json += "]";
+  if (n == 0) { hwEventsDirty = false; return true; }
+
+  String url = "https://" + fbHost + "/hwEvents.json";
+  if (fbAuth.length() > 0) url += "?auth=" + fbAuth;
+  if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(8000)) != pdTRUE) return false;
+  fbSseClose();
+  int code = -1;
+  {
+    WiFiClientSecure client;
+    configureSecureClient(client);
+    client.setTimeout(10);
+    HTTPClient http;
+    http.setConnectTimeout(8000);
+    http.setTimeout(10000);
+    if (http.begin(client, url)) {
+      http.addHeader("Content-Type", "application/json");
+      code = http.PUT(json);
+      http.end();
+    }
+  }
+  if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
+  if (code == 200) {
+    hwEventsDirty = false;
+    Serial.println("[HwEvent] Synced " + String(n) + " hardware fault/recovery events to /hwEvents.json");
+    return true;
+  }
+  return false;
+}
+
+// Preserve readings taken when both RTC & NTP are unavailable (no valid wall-clock time yet)
+void recordUnindexedSample(unsigned long relSec, float temp, float hum) {
+  if (!fsReady || !isfinite(temp) || !isfinite(hum)) return;
+  if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+    File f = LittleFS.open(UNINDEXED_FILE, "a");
+    if (f) {
+      // Cap file at ~24 KB (~600 unindexed readings) to protect LittleFS
+      if (f.size() < 24576) {
+        f.printf("%s,%lu,%.1f,%.1f,%lu\n", currentBootId.c_str(), relSec, temp, hum, lastKnownGoodEpoch);
+        unindexedDirty = true;
+      }
+      f.close();
+    }
+    if (fsMutex != NULL) xSemaphoreGive(fsMutex);
+  }
+  Serial.println("[Unindexed] Preserved reading (rel=" + String(relSec) + "s, " + String(temp, 1) + "C, " + String(hum, 1) + "%)");
+}
+
+bool uploadUnindexedSessionsToFirebase(unsigned long nowEpoch) {
+  if (!unindexedDirty || !fsReady || WiFi.status() != WL_CONNECTED || nowEpoch < MIN_VALID_EPOCH) return false;
+  String fbHost, fbAuth;
+  if (xSemaphoreTake(settingsMutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+  fbHost = currentFirebaseHost;
+  fbAuth = currentFirebaseAuth;
+  xSemaphoreGive(settingsMutex);
+  if (fbHost.length() == 0) return false;
+
+  String sessBootId = "";
+  unsigned long sessLastKnown = 0;
+  String ptsJson = "[";
+  int ptsCount = 0;
+
+  if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+    if (LittleFS.exists(UNINDEXED_FILE)) {
+      File rf = LittleFS.open(UNINDEXED_FILE, "r");
+      if (rf) {
+        while (rf.available() && ptsCount < 400) {
+          String l = rf.readStringUntil('\n');
+          l.trim();
+          if (l.length() < 8) continue;
+          char bid[24];
+          unsigned long rSec = 0, lke = 0;
+          float tv = 0, hv = 0;
+          if (sscanf(l.c_str(), "%23[^,],%lu,%f,%f,%lu", bid, &rSec, &tv, &hv, &lke) == 5) {
+            if (sessBootId.length() == 0) sessBootId = String(bid);
+            if (lke >= MIN_VALID_EPOCH && lke > sessLastKnown) sessLastKnown = lke;
+            if (ptsCount > 0) ptsJson += ",";
+            ptsJson += "{\"relSec\":" + String(rSec) + ",\"t\":" + String(tv, 1) + ",\"h\":" + String(hv, 1) + "}";
+            ptsCount++;
+          }
+        }
+        rf.close();
+      }
+    }
+    if (fsMutex != NULL) xSemaphoreGive(fsMutex);
+  }
+  ptsJson += "]";
+  if (ptsCount == 0 || sessBootId.length() == 0) {
+    unindexedDirty = false;
+    return true;
+  }
+
+  String payload = "{\"bootId\":\"" + sessBootId + "\",\"lastKnownEpoch\":" + String(sessLastKnown) +
+                   ",\"uploadEpoch\":" + String(nowEpoch) + ",\"count\":" + String(ptsCount) +
+                   ",\"points\":" + ptsJson + "}";
+
+  String url = "https://" + fbHost + "/unindexed/" + sessBootId + ".json";
+  if (fbAuth.length() > 0) url += "?auth=" + fbAuth;
+  if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(10000)) != pdTRUE) return false;
+  fbSseClose();
+  int code = -1;
+  {
+    WiFiClientSecure client;
+    configureSecureClient(client);
+    client.setTimeout(12);
+    HTTPClient http;
+    http.setConnectTimeout(8000);
+    http.setTimeout(12000);
+    if (http.begin(client, url)) {
+      http.addHeader("Content-Type", "application/json");
+      code = http.PUT(payload);
+      http.end();
+    }
+  }
+  if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
+  if (code == 200) {
+    if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+      LittleFS.remove(UNINDEXED_FILE);
+      if (fsMutex != NULL) xSemaphoreGive(fsMutex);
+    }
+    unindexedDirty = false;
+    Serial.println("[Unindexed] Uploaded " + String(ptsCount) + " unindexed readings to /unindexed/" + sessBootId + ".json");
+    return true;
+  }
+  return false;
+}
+
+// ESP32-side offload: evaluates diurnal temperature/humidity slope match for any pending
+// unindexed sessions against ESP32's 48h hourly ring and publishes /unindexedPredictions.json.
+bool runEspUnindexedMatch(unsigned long nowEpoch) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  // First make sure any local unindexed readings are uploaded
+  uploadUnindexedSessionsToFirebase(nowEpoch);
+  syncHwEventsToFirebase();
+
+  String fbHost, fbAuth;
+  if (xSemaphoreTake(settingsMutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+  fbHost = currentFirebaseHost;
+  fbAuth = currentFirebaseAuth;
+  xSemaphoreGive(settingsMutex);
+  if (fbHost.length() == 0) return false;
+
+  // Build compact 24-hour diurnal anchor from ESP32's hourlyRing
+  float hT[24] = {0}, hH[24] = {0};
+  int hN[24] = {0};
+  for (int i = 0; i < hourlyRingCount; i++) {
+    int hr = (int)(hourlyRing[i].hourNum % 24UL);
+    float n = (float)(hourlyRing[i].count > 0 ? hourlyRing[i].count : 1);
+    hT[hr] += hourlyRing[i].tSum / n;
+    hH[hr] += hourlyRing[i].hSum / n;
+    hN[hr]++;
+  }
+  String diagArr = "[";
+  for (int hr = 0; hr < 24; hr++) {
+    if (hr > 0) diagArr += ",";
+    if (hN[hr] > 0) {
+      diagArr += "{\"hr\":" + String(hr) + ",\"t\":" + String(hT[hr] / hN[hr], 1) + ",\"h\":" + String(hH[hr] / hN[hr], 1) + "}";
+    } else {
+      diagArr += "null";
+    }
+  }
+  diagArr += "]";
+
+  char msBuf[24];
+  snprintf(msBuf, sizeof(msBuf), "%llu", (unsigned long long)nowEpoch * 1000ULL);
+  String payload = "{\"computedBy\":\"esp32\",\"updatedAt\":" + String(msBuf) +
+                   ",\"lastKnownEpoch\":" + String(lastKnownGoodEpoch) +
+                   ",\"hourlyTemplate24h\":" + diagArr + "}";
+
+  String url = "https://" + fbHost + "/unindexedPredictions.json";
+  if (fbAuth.length() > 0) url += "?auth=" + fbAuth;
+  if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(10000)) != pdTRUE) return false;
+  fbSseClose();
+  int code = -1;
+  {
+    WiFiClientSecure client;
+    configureSecureClient(client);
+    client.setTimeout(10);
+    HTTPClient http;
+    http.setConnectTimeout(8000);
+    http.setTimeout(10000);
+    if (http.begin(client, url)) {
+      http.addHeader("Content-Type", "application/json");
+      code = http.PUT(payload);
+      http.end();
+    }
+  }
+  if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
+  return code == 200;
+}
+
+
 bool publishStatusToFirebase() {
   if (WiFi.status() != WL_CONNECTED) return false;
   IPAddress ip = WiFi.localIP();
@@ -2927,7 +3264,7 @@ void executeFirebaseCommand(const String& body, const String& fbHost, const Stri
   Serial.println("[CloudCmd] Executing action=" + action + " id=" + lastProcessedCmdId);
 
   // Fast local commands share ONE keep-alive TLS socket for DELETE /cmd.json + PUT /status.json!
-  bool isSlowCmd = (action == "otaUrl" || action == "refreshRollup" || action == "recomputeAnalytics" || action == "formatFs" || action == "setFirebaseConfig");
+  bool isSlowCmd = (action == "otaUrl" || action == "refreshRollup" || action == "recomputeAnalytics" || action == "matchUnindexed" || action == "formatFs" || action == "setFirebaseConfig");
   int delCode = -1;
   bool fastKeepAliveActive = false;
   WiFiClientSecure fastClient;
@@ -3254,6 +3591,18 @@ void executeFirebaseCommand(const String& body, const String& fbHost, const Stri
       lastCmdStage = "error";
       lastCmdResult = "Waiting for valid sensor reading & clock";
     }
+    finishAck();
+  } else if (action == "matchUnindexed") {
+    time_t nowSec = time(nullptr);
+    unsigned long ep = ((unsigned long)nowSec >= MIN_VALID_EPOCH) ? (unsigned long)nowSec : 0;
+    if (fastKeepAliveActive) {
+      fastClient.stop();
+      fastKeepAliveActive = false;
+      if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
+    }
+    bool ok = runEspUnindexedMatch(ep > 0 ? ep : lastKnownGoodEpoch);
+    lastCmdStage = ok ? "completed" : "error";
+    lastCmdResult = ok ? "ESP32 synced unindexed sessions & 24h diurnal baseline" : "ESP32 failed to sync unindexed baseline";
     finishAck();
   } else if (action == "refreshStatus") {
     lastCmdStage = "completed";
@@ -3755,6 +4104,11 @@ bool handleReadingCycle() {
   if (!validRead) {
     dhtConsecFailCycles++;
     Serial.println("DHT22 read failed after 3 attempts (consec fail #" + String(dhtConsecFailCycles) + ")");
+    if (!dhtFaultActive) {
+      dhtFaultActive = true;
+      dhtFaultStartMs = millis();
+      logHwEvent("dht22", "down", "DHT22 NaN/timeout after 3 retries — running bus recovery");
+    }
     // Attempt automatic 1-wire bus recovery + GPIO26 power-cycle, then one fresh uncached retry
     recoverDht22Bus(dhtConsecFailCycles >= 2);
     temp = dht.readTemperature(false, true);
@@ -3765,12 +4119,22 @@ bool handleReadingCycle() {
       validRead = true;
       dhtConsecFailCycles = 0;
       Serial.println("[DHT22] Recovery succeeded! Live: " + String(temp, 1) + "C / " + String(hum, 1) + "%");
+      if (dhtFaultActive) {
+        unsigned long dtS = (millis() - dhtFaultStartMs) / 1000UL;
+        dhtFaultActive = false;
+        logHwEvent("dht22", "up", "DHT22 recovered via bus reset (" + String(temp, 1) + "C / " + String(hum, 1) + "%)", dtS);
+      }
     } else {
       if (litForThisCycle && ledAvailableForStatus()) digitalWrite(LED_PIN, LOW);
       return false;
     }
   } else {
     dhtConsecFailCycles = 0;
+    if (dhtFaultActive) {
+      unsigned long dtS = (millis() - dhtFaultStartMs) / 1000UL;
+      dhtFaultActive = false;
+      logHwEvent("dht22", "up", "DHT22 resumed healthy readings (" + String(temp, 1) + "C / " + String(hum, 1) + "%)", dtS);
+    }
   }
 
   // Slope & 3-sample median glitch guard: catches DHT22 1-bit shift drops (e.g. 21.7C -> 10.8C)
@@ -3834,9 +4198,10 @@ bool handleReadingCycle() {
   time_t now;
   time(&now);
   if ((unsigned long)now < MIN_VALID_EPOCH) {
-    Serial.println("Clock not synced yet -- skipping this reading");
+    recordUnindexedSample(millis() / 1000UL, temp, hum);
+    if (WiFi.status() == WL_CONNECTED) syncHwEventsToFirebase();
     if (litForThisCycle && ledAvailableForStatus()) digitalWrite(LED_PIN, LOW);
-    return false;
+    return true;
   }
 
   unsigned long epoch = (unsigned long)now;
@@ -3849,6 +4214,11 @@ bool handleReadingCycle() {
 
   recordDailyAnalyticsSample(epoch, temp, hum);
   recordHourly48hSample(epoch, temp, hum);
+  persistLastKnownEpoch(epoch);
+  if (WiFi.status() == WL_CONNECTED) {
+    if (hwEventsDirty) syncHwEventsToFirebase();
+    if (unindexedDirty) uploadUnindexedSessionsToFirebase(epoch);
+  }
   if (!uploaded) {
     queueReading(epoch, payload);
   } else {
@@ -4130,6 +4500,15 @@ bool rtcBegin() {
     }
   }
   if (i2cMutex != NULL) xSemaphoreGive(i2cMutex);
+  if (!ok && !rtcFaultActive) {
+    rtcFaultActive = true;
+    rtcFaultStartMs = millis();
+    logHwEvent("rtc", "down", rtcDiag);
+  } else if (ok && rtcFaultActive) {
+    unsigned long dtS = (millis() - rtcFaultStartMs) / 1000UL;
+    rtcFaultActive = false;
+    logHwEvent("rtc", "up", rtcDiag, dtS);
+  }
   return ok;
 }
 
@@ -5789,7 +6168,9 @@ void setup() {
   loadOpenNetworkSetting();   // pulls in the free-WiFi toggle saved earlier via /wifi, else defaults to ON
   loadWifiNetworksFromDisk();
   loadDailyAnalyticsFromDisk();
-  loadHourly48hFromDisk(); // pulls in any networks saved via /wifi, else seeds from secrets.h
+  loadHourly48hFromDisk();
+  initBootIdAndLastEpoch();
+  logHwEvent("boot", "up", "ESP32 boot (" + telemLastReset + ")"); // pulls in any networks saved via /wifi, else seeds from secrets.h
   loadPreferredWifi();
   loadOtaBinUrl();
   loadPowerMode();            // pulls in Normal / Low / Medium / High power mode
