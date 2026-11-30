@@ -512,6 +512,50 @@
   // own canvas draw. The point itself keeps its hover highlight regardless
   // (pointHoverRadius is driven by core interaction, not this plugin).
   // Vertical dashed crosshair through the active tapped/hovered data point
+  // Draws vertical failure/recovery markers (DHT22 & RTC) directly on Temp & Humidity graphs
+  const hwEventsOverlayPlugin = {
+    id: 'hwEventsOverlay',
+    afterDatasetsDraw(chart){
+      const evs = window.hwEventsList;
+      if (!Array.isArray(evs) || !evs.length) return;
+      const { ctx, chartArea, scales: { x } } = chart;
+      if (!chartArea || !x) return;
+      ctx.save();
+      for (const e of evs){
+        const epMs = Number(e.epoch || 0) * 1000;
+        if (!epMs || epMs < x.min || epMs > x.max) continue;
+        const dev = String(e.device || '').toLowerCase();
+        if (dev !== 'dht22' && dev !== 'rtc') continue;
+        const px = x.getPixelForValue(epMs);
+        if (px < chartArea.left || px > chartArea.right) continue;
+        const isDown = e.state === 'down';
+        const color = dev === 'dht22'
+          ? (isDown ? 'rgba(239, 68, 68, 0.78)' : 'rgba(34, 197, 94, 0.72)')
+          : (isDown ? 'rgba(168, 85, 247, 0.78)' : 'rgba(56, 189, 248, 0.72)');
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(px, chartArea.top);
+        ctx.lineTo(px, chartArea.bottom);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const lbl = (dev === 'dht22' ? 'DHT' : 'RTC') + (isDown ? '↓' : '↑');
+        ctx.font = '600 9px "IBM Plex Mono", monospace';
+        const tw = ctx.measureText(lbl).width + 8;
+        const bx = Math.min(chartArea.right - tw - 2, Math.max(chartArea.left + 2, px - tw / 2));
+        const by = chartArea.top + 3;
+        ctx.fillStyle = color;
+        ctx.fillRect(bx, by, tw, 13);
+        ctx.fillStyle = '#fff';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(lbl, bx + 4, by + 6.5);
+      }
+      ctx.restore();
+    }
+  };
+
   const crosshairPlugin = {
     id: 'crosshairLine',
     afterDatasetsDraw(chart){
@@ -587,7 +631,7 @@
           pointHoverBackgroundColor: WEATHER_COLOR, borderWidth: 1.25, fill: false, parsing: false
         }]
       },
-      plugins: [gapShadingPlugin, dayNightStripPlugin, crosshairPlugin],
+      plugins: [gapShadingPlugin, dayNightStripPlugin, hwEventsOverlayPlugin, crosshairPlugin],
       options: {
         responsive: true,
         maintainAspectRatio: false,

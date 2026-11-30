@@ -1890,3 +1890,22 @@
   .ai-brief-body strong {
     color: var(--text); font-weight: 700;
   }
+
+  /* ---------- Hardware Faults & Un-Indexed Recovery Cards (v3.18.0) ---------- */
+  .hw-ev-row, .unidx-card {
+    padding: 9px 11px; border-radius: 12px; background: var(--panel-2);
+    border: 1px solid var(--border); margin-bottom: 8px;
+  }
+  .hw-ev-head {
+    display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 4px;
+  }
+  .hw-ev-dev { font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--text); }
+  .hw-ev-time { font-family: var(--mono); font-size: 10px; color: var(--muted); margin-left: auto; }
+  .hw-ev-cause { font-size: 12px; color: var(--muted); line-height: 1.4; }
+  .unidx-svg { width: 100%; max-width: 260px; height: 48px; display: block; margin: 6px 0; }
+  .unidx-cand {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 7px 9px; border-radius: 10px; background: rgba(255,255,255,0.03);
+    border: 1px solid var(--border); margin-bottom: 6px; font-size: 12px;
+  }
+  .unidx-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }

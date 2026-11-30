@@ -1,3 +1,7 @@
+## v3.17.6 (2026-11-29) — Fixed ESP32 Core 3.x Bit-Bang SDA Read + Step-by-Step RTC Recovery Diagnostics (Firmware-Only `3.15.3` / Build `13`)
+- **Fixed `bbWriteByte`/`bbReadByte` on ESP32 Core 3.x**: Explicitly switches `RTC_SDA_PIN` to `INPUT_PULLUP` when reading ACK and data bits so software bit-bang I2C reads the true SDA bus level instead of an output-only latch.
+- **Transparent Recovery Diagnostics in Cloud Health**: `rtcDiag` now reports every recovery step attempted (`bus-reset + hw 100/50/20k + sw-i2c` and the exact step like `addrW-NACK` / `reg00-NACK` / `addrR-NACK` or `auto-fixed via sw-i2c`), plus a clear hint when `0x68` is on the bus but rejecting register writes (TinyRTC VCC on 3.3V instead of 5V).
+
 ## v3.17.5 (2026-11-29) — Automatic DHT22 Latch-Up Bus Recovery & Optional GPIO26 Power-Cycle (Firmware-Only `3.15.2` / Build `12`)
 - **Automatic DHT22 Recovery (`recoverDht22Bus`)**: When DHT22 goes stale/NaN, the ESP32 now releases `GPIO 27` high-Z, sends a 25 ms wake/abort LOW pulse, waits 2.5 s idle HIGH, re-runs `dht.begin()`, and immediately retries with an uncached forced read (`readTemperature(false, true)`).
 - **Optional Hard Power-Cycle (`DHT_PWR_PIN = GPIO 26`)**: Drives `GPIO 26` HIGH at boot and cycles it LOW for 1.5 s → HIGH on consecutive failures—if you ever move the DHT22's VCC wire to `GPIO 26`, even deep silicon latch-ups recover automatically without touching the board.
