@@ -1699,6 +1699,37 @@ void configureSecureClient(WiFiClientSecure& client) {
 #endif
 }
 
+// Temporarily boosts CPU to 240 MHz during TLS handshakes or microsecond-critical DHT22
+// bit-banging so 80 MHz Low/Medium power modes never starve Core 0 IDLE (Task Watchdog)
+// or delay interrupts (Int Watchdog). Restores the power-mode clock on exit.
+static portMUX_TYPE cpuBoostMux = portMUX_INITIALIZER_UNLOCKED;
+static int cpuBoostRefCount = 0;
+
+struct ScopedCpuBoost {
+  ScopedCpuBoost() {
+    bool needBoost = false;
+    portENTER_CRITICAL(&cpuBoostMux);
+    if (cpuBoostRefCount == 0) needBoost = true;
+    cpuBoostRefCount++;
+    portEXIT_CRITICAL(&cpuBoostMux);
+    if (needBoost && getCpuFrequencyMhz() < 240) {
+      setCpuFrequencyMhz(240);
+    }
+  }
+  ~ScopedCpuBoost() {
+    bool needRestore = false;
+    portENTER_CRITICAL(&cpuBoostMux);
+    if (cpuBoostRefCount > 0) cpuBoostRefCount--;
+    if (cpuBoostRefCount == 0) needRestore = true;
+    portEXIT_CRITICAL(&cpuBoostMux);
+    if (needRestore) {
+      uint32_t targetMhz = (powerMode == POWER_NORMAL) ? 240 : 80;
+      if (getCpuFrequencyMhz() != targetMhz) setCpuFrequencyMhz(targetMhz);
+    }
+  }
+};
+
+
 // Reports the device's current local IP + SSID to Firebase, so it can be
 // found from any browser (even over cellular data) by checking
 // https://<host>/status.json -- doesn't depend on mDNS support, which many
@@ -1748,8 +1779,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.16.0"
-#define FW_BUILD   15
+#define FW_VERSION "3.16.6"
+#define FW_BUILD   21
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -2814,14 +2845,14 @@ bool syncHwEventsToFirebase() {
   return false;
 }
 
-// Preserve readings taken when both RTC & NTP are unavailable (no valid wall-clock time yet)
+// Preserve readings taken when both RTC & NTP are unavailable (no valid wall-clock time yet).
+// Supports multi-hour / multi-day stretches (up to 64 KB ~ 2,000 readings on LittleFS).
 void recordUnindexedSample(unsigned long relSec, float temp, float hum) {
   if (!fsReady || !isfinite(temp) || !isfinite(hum)) return;
   if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
     File f = LittleFS.open(UNINDEXED_FILE, "a");
     if (f) {
-      // Cap file at ~24 KB (~600 unindexed readings) to protect LittleFS
-      if (f.size() < 24576) {
+      if (f.size() < 65536) {
         f.printf("%s,%lu,%.1f,%.1f,%lu\n", currentBootId.c_str(), relSec, temp, hum, lastKnownGoodEpoch);
         unindexedDirty = true;
       }
@@ -2834,6 +2865,7 @@ void recordUnindexedSample(unsigned long relSec, float temp, float hum) {
 
 bool uploadUnindexedSessionsToFirebase(unsigned long nowEpoch) {
   if (!unindexedDirty || !fsReady || WiFi.status() != WL_CONNECTED || nowEpoch < MIN_VALID_EPOCH) return false;
+  ScopedCpuBoost cpuBoost;
   String fbHost, fbAuth;
   if (xSemaphoreTake(settingsMutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
   fbHost = currentFirebaseHost;
@@ -2841,74 +2873,125 @@ bool uploadUnindexedSessionsToFirebase(unsigned long nowEpoch) {
   xSemaphoreGive(settingsMutex);
   if (fbHost.length() == 0) return false;
 
-  String sessBootId = "";
-  unsigned long sessLastKnown = 0;
-  String ptsJson = "[";
-  int ptsCount = 0;
+  // Upload in 250-point chunks keyed by <bootId>_r<firstRelSec> so retries after a Wi-Fi blip
+  // NEVER overwrite earlier chunks. Also records exactBootEpoch when uploaded during the same boot.
+  const int CHUNK_MAX = 250;
+  bool anyUploaded = false;
+  for (int pass = 0; pass < 12; pass++) {
+    String sessBootId = "";
+    unsigned long sessLastKnown = 0;
+    unsigned long firstRelSec = 0;
+    bool hasFirstRel = false;
+    String ptsJson;
+    ptsJson.reserve(11500);
+    ptsJson = "[";
+    int ptsCount = 0;
+    long splitPos = -1;
 
-  if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-    if (LittleFS.exists(UNINDEXED_FILE)) {
-      File rf = LittleFS.open(UNINDEXED_FILE, "r");
-      if (rf) {
-        while (rf.available() && ptsCount < 400) {
-          String l = rf.readStringUntil('\n');
-          l.trim();
-          if (l.length() < 8) continue;
-          char bid[24];
-          unsigned long rSec = 0, lke = 0;
-          float tv = 0, hv = 0;
-          if (sscanf(l.c_str(), "%23[^,],%lu,%f,%f,%lu", bid, &rSec, &tv, &hv, &lke) == 5) {
-            if (sessBootId.length() == 0) sessBootId = String(bid);
-            if (lke >= MIN_VALID_EPOCH && lke > sessLastKnown) sessLastKnown = lke;
-            if (ptsCount > 0) ptsJson += ",";
-            ptsJson += "{\"relSec\":" + String(rSec) + ",\"t\":" + String(tv, 1) + ",\"h\":" + String(hv, 1) + "}";
-            ptsCount++;
-          }
-        }
-        rf.close();
-      }
-    }
-    if (fsMutex != NULL) xSemaphoreGive(fsMutex);
-  }
-  ptsJson += "]";
-  if (ptsCount == 0 || sessBootId.length() == 0) {
-    unindexedDirty = false;
-    return true;
-  }
-
-  String payload = "{\"bootId\":\"" + sessBootId + "\",\"lastKnownEpoch\":" + String(sessLastKnown) +
-                   ",\"uploadEpoch\":" + String(nowEpoch) + ",\"count\":" + String(ptsCount) +
-                   ",\"points\":" + ptsJson + "}";
-
-  String url = "https://" + fbHost + "/unindexed/" + sessBootId + ".json";
-  if (fbAuth.length() > 0) url += "?auth=" + fbAuth;
-  if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(10000)) != pdTRUE) return false;
-  fbSseClose();
-  int code = -1;
-  {
-    WiFiClientSecure client;
-    configureSecureClient(client);
-    client.setTimeout(12);
-    HTTPClient http;
-    http.setConnectTimeout(8000);
-    http.setTimeout(12000);
-    if (http.begin(client, url)) {
-      http.addHeader("Content-Type", "application/json");
-      code = http.PUT(payload);
-      http.end();
-    }
-  }
-  if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
-  if (code == 200) {
     if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-      LittleFS.remove(UNINDEXED_FILE);
+      if (LittleFS.exists(UNINDEXED_FILE)) {
+        File rf = LittleFS.open(UNINDEXED_FILE, "r");
+        if (rf) {
+          while (rf.available()) {
+            long lineStart = rf.position();
+            String l = rf.readStringUntil('\n');
+            l.trim();
+            if (l.length() < 8) continue;
+            char bid[24];
+            unsigned long rSec = 0, lke = 0;
+            float tv = 0, hv = 0;
+            if (sscanf(l.c_str(), "%23[^,],%lu,%f,%f,%lu", bid, &rSec, &tv, &hv, &lke) == 5) {
+              if (sessBootId.length() == 0) sessBootId = String(bid);
+              if (String(bid) != sessBootId || ptsCount >= CHUNK_MAX) {
+                splitPos = lineStart;
+                break;
+              }
+              if (!hasFirstRel) { firstRelSec = rSec; hasFirstRel = true; }
+              if (lke >= MIN_VALID_EPOCH && lke > sessLastKnown) sessLastKnown = lke;
+              if (ptsCount > 0) ptsJson += ",";
+              ptsJson += "{\"relSec\":" + String(rSec) + ",\"t\":" + String(tv, 1) + ",\"h\":" + String(hv, 1) + "}";
+              ptsCount++;
+            }
+          }
+          rf.close();
+        }
+      }
       if (fsMutex != NULL) xSemaphoreGive(fsMutex);
     }
-    unindexedDirty = false;
-    Serial.println("[Unindexed] Uploaded " + String(ptsCount) + " unindexed readings to /unindexed/" + sessBootId + ".json");
-    return true;
+    ptsJson += "]";
+
+    if (ptsCount == 0 || sessBootId.length() == 0) {
+      unindexedDirty = false;
+      break;
+    }
+
+    // Collision-free chunk key across retries/reboots
+    String nodeKey = sessBootId + "_r" + String(firstRelSec);
+    // If still in the exact same boot when NTP synced, we know the exact wall-clock boot epoch!
+    unsigned long upNow = millis() / 1000UL;
+    unsigned long exactBootEp = (sessBootId == currentBootId && nowEpoch > upNow) ? (nowEpoch - upNow) : 0;
+
+    String payload;
+    payload.reserve(ptsJson.length() + 220);
+    payload = "{\"bootId\":\"" + sessBootId + "\",\"chunkKey\":\"" + nodeKey +
+              "\",\"lastKnownEpoch\":" + String(sessLastKnown) +
+              ",\"uploadEpoch\":" + String(nowEpoch) +
+              ",\"exactBootEpoch\":" + String(exactBootEp) +
+              ",\"count\":" + String(ptsCount) +
+              ",\"points\":" + ptsJson + "}";
+
+    String url = "https://" + fbHost + "/unindexed/" + nodeKey + ".json";
+    if (fbAuth.length() > 0) url += "?auth=" + fbAuth;
+    if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(10000)) != pdTRUE) break;
+    fbSseClose();
+    int code = -1;
+    {
+      WiFiClientSecure client;
+      configureSecureClient(client);
+      client.setTimeout(15);
+      HTTPClient http;
+      http.setConnectTimeout(8000);
+      http.setTimeout(15000);
+      if (http.begin(client, url)) {
+        http.addHeader("Content-Type", "application/json");
+        code = http.PUT(payload);
+        http.end();
+      }
+    }
+    if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
+
+    if (code != 200) break;
+    anyUploaded = true;
+    Serial.println("[Unindexed] Uploaded " + String(ptsCount) + " pts to /unindexed/" + nodeKey + ".json");
+
+    if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1500)) == pdTRUE) {
+      if (splitPos < 0) {
+        LittleFS.remove(UNINDEXED_FILE);
+        unindexedDirty = false;
+      } else {
+        File rf = LittleFS.open(UNINDEXED_FILE, "r");
+        File wf = LittleFS.open("/unindexed.tmp", "w");
+        if (rf && wf) {
+          rf.seek(splitPos);
+          uint8_t buf[512];
+          while (rf.available()) {
+            size_t n = rf.read(buf, sizeof(buf));
+            if (n > 0) wf.write(buf, n);
+          }
+          rf.close(); wf.close();
+          LittleFS.remove(UNINDEXED_FILE);
+          LittleFS.rename("/unindexed.tmp", UNINDEXED_FILE);
+        } else {
+          if (rf) rf.close();
+          if (wf) wf.close();
+        }
+      }
+      if (fsMutex != NULL) xSemaphoreGive(fsMutex);
+    }
+    if (!unindexedDirty) break;
+    vTaskDelay(pdMS_TO_TICKS(50));
   }
-  return false;
+  return anyUploaded;
 }
 
 // ESP32-side offload: evaluates diurnal temperature/humidity slope match for any pending
@@ -2977,6 +3060,7 @@ bool runEspUnindexedMatch(unsigned long nowEpoch) {
 
 
 bool publishStatusToFirebase() {
+  ScopedCpuBoost cpuBoost;
   if (WiFi.status() != WL_CONNECTED) return false;
   IPAddress ip = WiFi.localIP();
   if (ip == IPAddress(0, 0, 0, 0)) return false;
@@ -4083,6 +4167,7 @@ static void recoverDht22Bus(bool hardPowerCycle) {
 }
 
 bool handleReadingCycle() {
+  ScopedCpuBoost cpuBoost;
   bool litForThisCycle = ledAvailableForStatus();
   if (litForThisCycle) digitalWrite(LED_PIN, HIGH);
 
@@ -4223,14 +4308,20 @@ bool handleReadingCycle() {
     queueReading(epoch, payload);
   } else {
     if (lastAnalyticsPublishMs == 0 || (millis() - lastAnalyticsPublishMs >= ANALYTICS_PUBLISH_INTERVAL_MS)) {
+      vTaskDelay(pdMS_TO_TICKS(50));
       publishAnalyticsToFirebase(temp, hum, epoch);
     }
     if (lastRollupPublishMs == 0 || (millis() - lastRollupPublishMs >= ROLLUP_PUBLISH_INTERVAL_MS)) {
       unsigned long t0 = millis();
+      vTaskDelay(pdMS_TO_TICKS(50));
       bool rOk = publishClimateRollupToFirebase(epoch);
+      vTaskDelay(pdMS_TO_TICKS(50));
       bool hOk = publishHourly48hToFirebase(epoch);
       unsigned long dt = millis() - t0;
-      if (rOk || hOk) publishPerfStatsToFirebase(epoch, 20, (dt > 20 ? dt - 20 : 0), dt);
+      if (rOk || hOk) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        publishPerfStatsToFirebase(epoch, 20, (dt > 20 ? dt - 20 : 0), dt);
+      }
     }
   }
 
@@ -4297,60 +4388,60 @@ static void i2cRecoverBus(int& sdaIdleOut, int& sclIdleOut) {
 // Arduino Core 3.x hardware Wire returns err 4 despite valid ACK (bbAck=1).
 bool rtcUseBitBang = false;
 
-static inline void bbDelay() { delayMicroseconds(15); }
+static inline void bbDelay() { delayMicroseconds(20); }
+static inline void bbSdaHigh() { pinMode(RTC_SDA_PIN, INPUT_PULLUP); }
+static inline void bbSdaLow()  { digitalWrite(RTC_SDA_PIN, LOW); pinMode(RTC_SDA_PIN, OUTPUT); digitalWrite(RTC_SDA_PIN, LOW); }
+static inline void bbSclHigh() { pinMode(RTC_SCL_PIN, INPUT_PULLUP); }
+static inline void bbSclLow()  { digitalWrite(RTC_SCL_PIN, LOW); pinMode(RTC_SCL_PIN, OUTPUT); digitalWrite(RTC_SCL_PIN, LOW); }
+
 static void bbInitPins() {
   Wire.end();
-  pinMode(RTC_SDA_PIN, OUTPUT_OPEN_DRAIN);
-  pinMode(RTC_SCL_PIN, OUTPUT_OPEN_DRAIN);
-  digitalWrite(RTC_SDA_PIN, HIGH);
-  digitalWrite(RTC_SCL_PIN, HIGH);
+  // Fully detach ESP32 I2C peripheral matrix from GPIO 21/22 before software bit-bang
+  gpio_reset_pin((gpio_num_t)RTC_SDA_PIN);
+  gpio_reset_pin((gpio_num_t)RTC_SCL_PIN);
+  bbSdaHigh();
+  bbSclHigh();
   bbDelay();
 }
 static void bbStart() {
-  digitalWrite(RTC_SDA_PIN, HIGH);
-  digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
-  digitalWrite(RTC_SDA_PIN, LOW);  bbDelay();
-  digitalWrite(RTC_SCL_PIN, LOW);  bbDelay();
+  bbSdaHigh();
+  bbSclHigh(); bbDelay();
+  bbSdaLow();  bbDelay();
+  bbSclLow();  bbDelay();
 }
 static void bbStop() {
-  digitalWrite(RTC_SDA_PIN, LOW);  bbDelay();
-  digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
-  digitalWrite(RTC_SDA_PIN, HIGH); bbDelay();
+  bbSdaLow();  bbDelay();
+  bbSclHigh(); bbDelay();
+  bbSdaHigh(); bbDelay();
 }
 static bool bbWriteByte(uint8_t b) {
-  pinMode(RTC_SDA_PIN, OUTPUT_OPEN_DRAIN);
   for (int i = 7; i >= 0; i--) {
-    digitalWrite(RTC_SDA_PIN, (b & (1 << i)) ? HIGH : LOW);
+    if (b & (1 << i)) bbSdaHigh(); else bbSdaLow();
     bbDelay();
-    digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
-    digitalWrite(RTC_SCL_PIN, LOW);  bbDelay();
+    bbSclHigh(); bbDelay();
+    bbSclLow();  bbDelay();
   }
-  // Explicitly switch SDA to INPUT_PULLUP so ESP32 Core 3.x reads the true bus level for ACK
-  digitalWrite(RTC_SDA_PIN, HIGH);
-  pinMode(RTC_SDA_PIN, INPUT_PULLUP);
+  bbSdaHigh(); // release SDA for slave ACK
   bbDelay();
-  digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
+  bbSclHigh(); bbDelay();
   bool ack = (digitalRead(RTC_SDA_PIN) == LOW);
-  digitalWrite(RTC_SCL_PIN, LOW);  bbDelay();
-  pinMode(RTC_SDA_PIN, OUTPUT_OPEN_DRAIN);
-  digitalWrite(RTC_SDA_PIN, HIGH);
+  bbSclLow();  bbDelay();
   return ack;
 }
 static uint8_t bbReadByte(bool sendAck) {
   uint8_t b = 0;
-  digitalWrite(RTC_SDA_PIN, HIGH);
-  pinMode(RTC_SDA_PIN, INPUT_PULLUP);
+  bbSdaHigh(); // release SDA so slave drives data
   for (int i = 7; i >= 0; i--) {
     bbDelay();
-    digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
+    bbSclHigh(); bbDelay();
     if (digitalRead(RTC_SDA_PIN) == HIGH) b |= (1 << i);
-    digitalWrite(RTC_SCL_PIN, LOW);
+    bbSclLow();
   }
-  pinMode(RTC_SDA_PIN, OUTPUT_OPEN_DRAIN);
-  digitalWrite(RTC_SDA_PIN, sendAck ? LOW : HIGH); bbDelay();
-  digitalWrite(RTC_SCL_PIN, HIGH); bbDelay();
-  digitalWrite(RTC_SCL_PIN, LOW);  bbDelay();
-  digitalWrite(RTC_SDA_PIN, HIGH);
+  if (sendAck) bbSdaLow(); else bbSdaHigh();
+  bbDelay();
+  bbSclHigh(); bbDelay();
+  bbSclLow();  bbDelay();
+  bbSdaHigh();
   return b;
 }
 static bool i2cBitBangProbe(uint8_t addr7) {
@@ -4371,7 +4462,11 @@ static bool bbReadRegs7(uint8_t out[7], const char** failStepOut = nullptr) {
   if (!bbWriteByte((uint8_t)((DS1307_I2C_ADDR << 1) | 1))) { bbStop(); if (failStepOut) *failStepOut = "addrR-NACK"; return false; }
   for (int i = 0; i < 7; i++) out[i] = bbReadByte(i < 6);
   bbStop();
-  if (failStepOut) *failStepOut = "OK";
+  // Sanity: if all 7 bytes are 0x00, SDA was stuck LOW or chip is uninitialized/not driving
+  bool allZero = true;
+  for (int i = 0; i < 7; i++) { if (out[i] != 0) { allZero = false; break; } }
+  if (allZero && failStepOut) *failStepOut = "all-0x00";
+  else if (failStepOut) *failStepOut = "OK";
   return true;
 }
 static bool bbWriteRegs7(const uint8_t in[7]) {
@@ -4426,6 +4521,8 @@ bool rtcBegin() {
   const uint32_t freqs[3] = { 100000UL, 50000UL, 20000UL };
 
   Wire.end();
+  gpio_reset_pin((gpio_num_t)RTC_SDA_PIN);
+  gpio_reset_pin((gpio_num_t)RTC_SCL_PIN);
   pinMode(RTC_SDA_PIN, INPUT);
   pinMode(RTC_SCL_PIN, INPUT);
   delayMicroseconds(50);
@@ -4454,7 +4551,6 @@ bool rtcBegin() {
   } else {
     const char* bbStep = "unknown";
     uint8_t regs[7] = {0};
-    // Give bus 150ms + clean recovery before trying sw-i2c (3 retries)
     i2cRecoverBus(sdaIdle, sclIdle);
     delay(150);
     for (int r = 0; r < 3; r++) {
@@ -4480,7 +4576,6 @@ bool rtcBegin() {
         }
       }
       bool bbAck = i2cBitBangProbe(DS1307_I2C_ADDR);
-      // If bus scan woke 0x68 (bbAck=1), immediately retry reading the 7 registers now!
       if (bbAck) {
         delay(30);
         if (bbReadRegs7(regs, &bbStep)) {
@@ -4494,8 +4589,7 @@ bool rtcBegin() {
         Wire.setTimeOut(50);
         rtcDiag = "tried bus-reset + hw 100/50/20k (err " + String(err) + ") + sw-i2c (" + String(bbStep) +
                   ", extPU=" + String(extSda) + "/" + String(extScl) + " bbAck=" + String(bbAck ? 1 : 0) +
-                  "); bus: " + (found.length() ? found : "empty") +
-                  (found.indexOf("0x68") >= 0 ? " — DS1307 VCC must be 5V/VIN (blocks I2C at 3.3V)" : "");
+                  "); bus: " + (found.length() ? found : "empty");
       }
     }
   }
@@ -4535,8 +4629,13 @@ bool rtcHasValidTime() {
     valid = oscRunning && (year2000 >= 2021 && year2000 <= 2099) &&
             (month >= 1 && month <= 12) && (day >= 1 && day <= 31) &&
             (hour >= 0 && hour <= 23) && (minute >= 0 && minute <= 59) && (sec >= 0 && sec <= 59);
+    char rawHex[24];
+    snprintf(rawHex, sizeof(rawHex), "%02X%02X%02X%02X%02X%02X%02X",
+             regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6]);
     rtcDiag = String(year2000) + "-" + String(month) + "-" + String(day) +
-              (oscRunning ? "" : " (CH halted)") + (rtcUseBitBang ? " [sw-i2c]" : "");
+              (oscRunning ? "" : " (CH halted)") +
+              (rtcUseBitBang ? " [sw-i2c]" : "") +
+              (valid ? "" : (" raw=" + String(rawHex)));
   } else {
     rtcDiag = "read failed (" + String(rtcUseBitBang ? "sw-i2c" : "hw-i2c") + ")";
   }
@@ -4680,9 +4779,10 @@ void syncTimeSources() {
       // Read back to verify the write actually stuck (catches 3.3V-powered DS1307 lockouts).
       rtcTimeValid = rtcHasValidTime();
       lastRtcCalibrationMillis = millis();
+      if (!rtcTimeValid) rtcDiag += " | NTP write failed";
       Serial.println(rtcTimeValid
         ? ("RTC calibrated from NTP (was off by " + String(driftSec) + "s).")
-        : "RTC write ACKed but read-back still invalid -- check VCC is 5V (not 3.3V) on DS1307.");
+        : "RTC write ACKed but read-back still invalid -- check DS1307 crystal/battery.");
     } else {
       lastRtcCalibrationMillis = millis(); // retry in 30s since rtcTimeValid is false
       Serial.println("RTC calibration write failed -- will retry in 30s.");
@@ -4849,6 +4949,7 @@ void otaStreamLog(const String& msg, bool streamToHttp) {
 // Downloads a compiled .bin from an https:// URL, flashes via Update.h, blinks
 // the blue LED every 200ms, and optionally streams live status lines to Core 1 HTTP.
 bool performOtaFromUrl(const String& url, String& errOut, bool streamToHttp) {
+  ScopedCpuBoost otaFullBoost;
   if (!url.startsWith("https://") || url.length() > 256 || url.indexOf(' ') >= 0) {
     errOut = "URL must start with https:// and contain no spaces.";
     otaStreamLog("[OTA] FAILED: " + errOut, streamToHttp);
@@ -4870,13 +4971,17 @@ bool performOtaFromUrl(const String& url, String& errOut, bool streamToHttp) {
   {
     time_t nowSec = time(nullptr);
     unsigned long ep = ((unsigned long)nowSec >= MIN_VALID_EPOCH) ? (unsigned long)nowSec : 0;
+    ScopedCpuBoost otaCpuBoost;
+    if (hwEventsDirty) syncHwEventsToFirebase();
     if (ep > 0) {
+      if (unindexedDirty) uploadUnindexedSessionsToFirebase(ep);
       if (isfinite(lastTemp) && isfinite(lastHum)) publishAnalyticsToFirebase(lastTemp, lastHum, ep);
       bool rOk = publishClimateRollupToFirebase(ep);
       bool hOk = publishHourly48hToFirebase(ep);
       if (fsReady && (rOk || hOk)) {
         if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1500)) == pdTRUE) {
           if (LittleFS.exists(QUEUE_TMP_FILE)) LittleFS.remove(QUEUE_TMP_FILE);
+          if (LittleFS.exists("/unindexed.tmp")) LittleFS.remove("/unindexed.tmp");
           if (fsMutex != NULL) xSemaphoreGive(fsMutex);
         }
         otaStreamLog("[OTA] Cloud sync complete & temp storage cleaned.", streamToHttp);
@@ -5719,7 +5824,7 @@ void sensorUploadTask(void* param) {
     unsigned long readInterval = firstReadDone ? effectiveReadUploadIntervalMs() : 10000UL;
     if (lastReadUploadLocal == 0 || (now - lastReadUploadLocal >= readInterval)) {
       lastReadUploadLocal = now;
-      if (handleReadingCycle() && timeSynced) {
+      if (handleReadingCycle()) {
         firstReadDone = true;
       }
     }
@@ -5728,6 +5833,11 @@ void sensorUploadTask(void* param) {
       lastDrainAttemptLocal = now;
       if (uploadsAllowedNow() && WiFi.status() == WL_CONNECTED) {
         drainQueue(DRAIN_BATCH_SIZE);
+        if (hwEventsDirty) syncHwEventsToFirebase();
+        if (unindexedDirty) {
+          time_t epNow = time(nullptr);
+          if ((unsigned long)epNow >= MIN_VALID_EPOCH) uploadUnindexedSessionsToFirebase((unsigned long)epNow);
+        }
       }
     }
 
