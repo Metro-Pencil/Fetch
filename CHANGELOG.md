@@ -1,3 +1,7 @@
+## v3.18.2 (2026-12-01) — Watchdog Crash Fix (240 MHz Scoped CPU Boost) & Detailed Diagnostics JSON Export (Firmware `3.16.2` / Build `17` + Dashboard `3.18.2`)
+- **Fixed `Task Watchdog` & `Int Watchdog` Reboots in Low/Medium Power Mode**: Added `ScopedCpuBoost` to temporarily run at 240 MHz during TLS handshakes (`fbSseOpen`, `publishStatusToFirebase`) and DHT22 bit-bang reads (`handleReadingCycle`), plus 50 ms `vTaskDelay` yields between sequential Firebase uploads so Core 0 `IDLE0` is never starved.
+- **New `Download Detailed JSON` Button**: Exports a complete diagnostic snapshot (`/status.json`, `/hwEvents.json`, `/unindexed.json`, `/analytics.json`, `/climateRollup.json`, `/hourly48h.json`, `/perfStats.json`, `/processTimings.json`) into a timestamped `.json` file from **Graphs → Hardware Faults & Recovery**.
+
 ## v3.17.6 (2026-11-29) — Fixed ESP32 Core 3.x Bit-Bang SDA Read + Step-by-Step RTC Recovery Diagnostics (Firmware-Only `3.15.3` / Build `13`)
 - **Fixed `bbWriteByte`/`bbReadByte` on ESP32 Core 3.x**: Explicitly switches `RTC_SDA_PIN` to `INPUT_PULLUP` when reading ACK and data bits so software bit-bang I2C reads the true SDA bus level instead of an output-only latch.
 - **Transparent Recovery Diagnostics in Cloud Health**: `rtcDiag` now reports every recovery step attempted (`bus-reset + hw 100/50/20k + sw-i2c` and the exact step like `addrW-NACK` / `reg00-NACK` / `addrR-NACK` or `auto-fixed via sw-i2c`), plus a clear hint when `0x68` is on the bus but rejecting register writes (TinyRTC VCC on 3.3V instead of 5V).

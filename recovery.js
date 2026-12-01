@@ -203,7 +203,7 @@ window.hwEventsList = [];
 
     const tpl = buildDiurnalTemplate(validReadings);
     // Downsample unindexed points to at most 40 evenly spaced points for fast scoring
-    const stride = Math.max(1, Math.floor(sortedPts.length / 40));
+    const stride = Math.max(1, Math.floor(sortedPts.length / 72));
     const samplePts = sortedPts.filter((_, i) => i % stride === 0 || i === sortedPts.length - 1);
     const headPts = samplePts.slice(0, Math.min(5, samplePts.length)).map(p => ({ x: p.relSec, t: p.t, h: p.h }));
     const tailPts = samplePts.slice(-Math.min(5, samplePts.length)).map(p => ({ x: p.relSec, t: p.t, h: p.h }));
@@ -214,7 +214,7 @@ window.hwEventsList = [];
     for (const g of gaps){
       const minT0 = g.gStart + 30;
       const maxT0 = Math.max(minT0, g.gEnd - spanSec - 30);
-      const stepSec = Math.max(300, Math.floor((maxT0 - minT0) / 80)); // 5-min resolution up to 80 probes per gap
+      const stepSec = Math.max(300, Math.floor((maxT0 - minT0) / 160)); // 5-min resolution up to 160 probes per gap
 
       // Compute boundary slopes from indexed readings adjacent to this gap
       let beforeSlopeT = null, afterSlopeT = null;
@@ -309,9 +309,23 @@ window.hwEventsList = [];
       }
     }
 
+    // If ESP32 stayed powered in the same boot until NTP synced, exactBootEpoch gives the exact second-accurate timestamp!
+    const top = [];
+    if (session.exactBootEpoch && Number(session.exactBootEpoch) > 1600000000){
+      const exactStart = Math.round(Number(session.exactBootEpoch) + firstRel);
+      top.push({
+        startEpoch: exactStart,
+        endEpoch: Math.round(exactStart + spanSec),
+        firstRel,
+        confidencePct: 100,
+        boundaryPct: 100,
+        slopePct: 100,
+        diurnalPct: 100,
+        exactSameBoot: true
+      });
+    }
     // Deduplicate local maxima separated by >= 30 min and return Top 3
     candidates.sort((a, b) => b.confidencePct - a.confidencePct);
-    const top = [];
     for (const c of candidates){
       if (top.every(t => Math.abs(t.startEpoch - c.startEpoch) >= 1800)){
         top.push(c);
@@ -345,7 +359,38 @@ window.hwEventsList = [];
       fetchJsonFast(appendAuthParam('https://' + host + '/unindexed.json'), 4500),
       fetchJsonFast(appendAuthParam('https://' + host + '/unindexedPredictions.json'), 4000)
     ]);
-    unindexedSessions = (raw && typeof raw === 'object') ? raw : {};
+    const merged = {};
+    if (raw && typeof raw === 'object'){
+      for (const [nodeKey, val] of Object.entries(raw)){
+        if (!val || !Array.isArray(val.points) || !val.points.length) continue;
+        const bid = String(val.bootId || nodeKey);
+        if (!merged[bid]){
+          merged[bid] = {
+            bootId: bid,
+            nodeKeys: [nodeKey],
+            lastKnownEpoch: Number(val.lastKnownEpoch || 0),
+            uploadEpoch: Number(val.uploadEpoch || 0),
+            exactBootEpoch: Number(val.exactBootEpoch || 0),
+            points: val.points.slice()
+          };
+        } else {
+          merged[bid].nodeKeys.push(nodeKey);
+          if (Number(val.lastKnownEpoch || 0) > merged[bid].lastKnownEpoch) merged[bid].lastKnownEpoch = Number(val.lastKnownEpoch);
+          if (Number(val.uploadEpoch || 0) > merged[bid].uploadEpoch) merged[bid].uploadEpoch = Number(val.uploadEpoch);
+          if (Number(val.exactBootEpoch || 0) > 1600000000) merged[bid].exactBootEpoch = Number(val.exactBootEpoch);
+          merged[bid].points.push(...val.points);
+        }
+      }
+      // Sort and deduplicate merged points by relSec so multi-chunk curves & spans are always in chronological order
+      for (const bid of Object.keys(merged)){
+        const seen = new Set();
+        merged[bid].points = merged[bid].points
+          .filter(p => p && Number.isFinite(p.relSec) && Number.isFinite(p.t) && Number.isFinite(p.h))
+          .sort((a, b) => a.relSec - b.relSec)
+          .filter(p => { if (seen.has(p.relSec)) return false; seen.add(p.relSec); return true; });
+      }
+    }
+    unindexedSessions = merged;
     if (pred && typeof pred === 'object') espUnindexedTemplate = pred;
     try { localStorage.setItem(UNINDEXED_LS, JSON.stringify(unindexedSessions)); } catch(e) {}
     renderUnindexedRecoveryCard();
@@ -364,10 +409,16 @@ window.hwEventsList = [];
     }
 
     const validReadings = (typeof getValidSorted === 'function') ? getValidSorted() : [];
+    const baselineSig = validReadings.length + '_' + (validReadings.length ? validReadings[validReadings.length - 1].epochMs : 0);
+    if (window._unidxBaselineSig !== baselineSig){
+      unindexedPredictions = {};
+      window._unidxBaselineSig = baselineSig;
+    }
     listEl.innerHTML = keys.map(bootId => {
       const s = unindexedSessions[bootId];
       const pts = s.points || [];
-      const spanMin = pts.length >= 2 ? Math.round((pts[pts.length - 1].relSec - pts[0].relSec) / 60) : 1;
+      const spanMin = pts.length >= 2 ? Math.max(1, Math.round((pts[pts.length - 1].relSec - pts[0].relSec) / 60)) : 1;
+      const spanLabel = spanMin >= 60 ? (Math.floor(spanMin / 60) + 'h ' + (spanMin % 60) + 'm') : (spanMin + ' min');
       const preds = unindexedPredictions[bootId] || solveUnindexedSession(s, validReadings);
       unindexedPredictions[bootId] = preds;
 
@@ -405,19 +456,25 @@ window.hwEventsList = [];
     const pts = (s.points || []).slice().sort((a, b) => a.relSec - b.relSec);
     if (!pts.length) return;
     const firstRel = pts[0].relSec;
-    const patchBody = {};
-    for (const p of pts){
-      const ep = Math.round(Number(startEpochSec) + (p.relSec - firstRel));
-      patchBody[String(ep)] = { temp: p.t, hum: p.h, t: ep, recoveredFrom: bootId };
-    }
     try {
-      const res = await fetch('https://' + host + '/readings.json' + getFbAuthParam(), {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patchBody)
-      });
-      if (!res.ok) throw new Error('Firebase PATCH HTTP ' + res.status);
-      await fetch('https://' + host + '/unindexed/' + encodeURIComponent(bootId) + '.json' + getFbAuthParam(), { method: 'DELETE' });
+      for (let i = 0; i < pts.length; i += 250){
+        const chunk = pts.slice(i, i + 250);
+        const patchBody = {};
+        for (const p of chunk){
+          const ep = Math.round(Number(startEpochSec) + (p.relSec - firstRel));
+          patchBody[String(ep)] = { temp: p.t, hum: p.h, t: ep, recoveredFrom: bootId };
+        }
+        const res = await fetch('https://' + host + '/readings.json' + getFbAuthParam(), {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patchBody)
+        });
+        if (!res.ok) throw new Error('Firebase PATCH HTTP ' + res.status);
+      }
+      const delKeys = Array.isArray(s.nodeKeys) && s.nodeKeys.length ? s.nodeKeys : [bootId];
+      await Promise.all(delKeys.map(nk =>
+        fetch('https://' + host + '/unindexed/' + encodeURIComponent(nk) + '.json' + getFbAuthParam(), { method: 'DELETE' }).catch(() => {})
+      ));
       delete unindexedSessions[bootId];
       renderUnindexedRecoveryCard();
       showToast('Placed ' + pts.length + ' recovered readings into Firebase!');
@@ -439,7 +496,11 @@ window.hwEventsList = [];
     const host = (typeof getHost === 'function') ? getHost() : '';
     if (!host) return;
     if (!confirm('Discard un-indexed session ' + bootId + ' permanently?')) return;
-    await fetch('https://' + host + '/unindexed/' + encodeURIComponent(bootId) + '.json' + getFbAuthParam(), { method: 'DELETE' }).catch(() => {});
+    const s = unindexedSessions[bootId];
+    const delKeys = (s && Array.isArray(s.nodeKeys) && s.nodeKeys.length) ? s.nodeKeys : [bootId];
+    await Promise.all(delKeys.map(nk =>
+      fetch('https://' + host + '/unindexed/' + encodeURIComponent(nk) + '.json' + getFbAuthParam(), { method: 'DELETE' }).catch(() => {})
+    ));
     delete unindexedSessions[bootId];
     renderUnindexedRecoveryCard();
     showToast('Discarded un-indexed session ' + bootId);
@@ -461,7 +522,9 @@ window.hwEventsList = [];
       return;
     }
     const preds = unindexedPredictions[bootId] || [];
-    const pts = (s.points || []).slice(0, 30);
+    const allPts = (s.points || []).slice().sort((a, b) => a.relSec - b.relSec);
+    const gStride = Math.max(1, Math.floor(allPts.length / 36));
+    const pts = allPts.filter((_, i) => i % gStride === 0 || i === allPts.length - 1);
     outEl.textContent = 'Asking Gemini Flash to evaluate slope & boundary fit…';
     const prompt =
       'You are a time-series signal analyst helping place un-indexed ESP32 room temperature/humidity readings into their most likely real timestamp.\n' +
@@ -477,6 +540,55 @@ window.hwEventsList = [];
     }
   }
 
+
+  async function downloadDetailedDiagnosticsJson(){
+    const btn = document.getElementById('btn-dl-diag-json');
+    if (btn){ btn.disabled = true; btn.textContent = 'Exporting…'; }
+    try {
+      const host = (typeof getHost === 'function') ? getHost() : '';
+      const grab = async (path) => host ? await fetchJsonFast(appendAuthParam('https://' + host + path), 4500) : null;
+      const [status, hwEvents, analytics, rollup, hourly48h, perfStats, procTimings, unindexed] = await Promise.all([
+        grab('/status.json'),
+        grab('/hwEvents.json'),
+        grab('/analytics.json'),
+        grab('/climateRollup.json'),
+        grab('/hourly48h.json'),
+        grab('/perfStats.json'),
+        grab('/processTimings.json'),
+        grab('/unindexed.json')
+      ]);
+      const report = {
+        exportedAt: new Date().toISOString(),
+        appVersion: (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '3.18.2',
+        firebaseHost: host || null,
+        status: status || (typeof lastFetchedStatus !== 'undefined' ? lastFetchedStatus : null),
+        hwEvents: hwEvents || window.hwEventsList || [],
+        unindexedSessions: unindexed || unindexedSessions || {},
+        unindexedPredictions: unindexedPredictions || {},
+        analytics: analytics || null,
+        climateRollup: rollup || null,
+        hourly48h: hourly48h || null,
+        perfStats: perfStats || null,
+        processTimings: procTimings || null
+      };
+      const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'room-logger-diagnostics-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      if (typeof showToast === 'function') showToast('Downloaded detailed diagnostics JSON');
+    } catch(err) {
+      if (typeof showToast === 'function') showToast('Export failed: ' + err.message);
+    } finally {
+      if (btn){ btn.disabled = false; btn.textContent = 'Download Detailed JSON'; }
+    }
+  }
+  window.downloadDetailedDiagnosticsJson = downloadDetailedDiagnosticsJson;
+
   // Expose globally
   window.fetchHwEvents = fetchHwEvents;
   window.fetchUnindexedSessions = fetchUnindexedSessions;
@@ -486,6 +598,7 @@ window.hwEventsList = [];
   window.triggerEspUnindexedMatch = triggerEspUnindexedMatch;
   window.askGeminiForUnindexed = askGeminiForUnindexed;
   window.solveUnindexedSession = solveUnindexedSession;
+  window.renderUnindexedRecoveryCard = renderUnindexedRecoveryCard;
 
   setTimeout(() => {
     renderHwEventsCard();
