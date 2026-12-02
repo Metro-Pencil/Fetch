@@ -28,12 +28,24 @@ window.hwEventsList = [];
   }
 
   // ---------- 1. Hardware Faults Timeline (DHT22 & RTC start/stop events) ----------
+  function normalizeHwEvents(raw){
+    const list = [];
+    if (Array.isArray(raw)){
+      raw.forEach((v, idx) => { if (v && typeof v === 'object') list.push(Object.assign({ _fbKey: String(idx), _isLegacyArr: true }, v)); });
+    } else if (raw && typeof raw === 'object'){
+      for (const [k, v] of Object.entries(raw)){
+        if (v && typeof v === 'object') list.push(Object.assign({ _fbKey: k, _isLegacyArr: false }, v));
+      }
+    }
+    return list.sort((a, b) => (Number(b.epoch || 0) - Number(a.epoch || 0)) || (Number(b.uptimeSec || 0) - Number(a.uptimeSec || 0)));
+  }
+
   async function fetchHwEvents(){
     const host = (typeof getHost === 'function') ? getHost() : '';
     if (!host) return window.hwEventsList;
-    const data = await fetchJsonFast(appendAuthParam('https://' + host + '/hwEvents.json'), 4000);
-    if (Array.isArray(data)){
-      window.hwEventsList = data.filter(Boolean).sort((a, b) => (Number(b.epoch || 0) - Number(a.epoch || 0)));
+    const data = await fetchJsonFast(appendAuthParam('https://' + host + '/hwEvents.json'), 4500);
+    if (data !== null){
+      window.hwEventsList = normalizeHwEvents(data);
       try { localStorage.setItem(HW_EVENTS_LS, JSON.stringify(window.hwEventsList)); } catch(e) {}
       renderHwEventsCard();
       if (typeof tempChart !== 'undefined' && tempChart) tempChart.update('none');
@@ -588,6 +600,299 @@ window.hwEventsList = [];
     }
   }
   window.downloadDetailedDiagnosticsJson = downloadDetailedDiagnosticsJson;
+
+
+  // ---------- 3. Dedicated Firebase Data Vault, 7-Day Cleanup Advisor & Full DB Export (v3.19.0) ----------
+  const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+  let activeVaultTab = 'events';
+  let vaultCache = null;
+
+  function fmtKb(obj){
+    try {
+      const b = new Blob([JSON.stringify(obj || {})]).size;
+      if (b < 1024) return b + ' B';
+      if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+      return (b / (1024 * 1024)).toFixed(2) + ' MB';
+    } catch(e) { return '—'; }
+  }
+
+  function ageDaysFromMs(ms){
+    if (!ms || !Number.isFinite(ms)) return 0;
+    return Math.max(0, (Date.now() - ms) / 86400000);
+  }
+
+  async function refreshCloudVault(forceToast){
+    const host = (typeof getHost === 'function') ? getHost() : '';
+    const pane = document.getElementById('vault-pane');
+    if (!host){
+      if (pane) pane.innerHTML = '<div class="ota-meta" style="margin:0;">Set your Firebase RTDB host on the Graphs tab first.</div>';
+      return;
+    }
+    if (pane && !vaultCache) pane.innerHTML = '<div class="ota-meta" style="margin:0;">Scanning permanent Firebase sections…</div>';
+
+    const grab = (p, t) => fetchJsonFast(appendAuthParam('https://' + host + p), t || 4500);
+    const [hwRaw, unidxRaw, brief, briefHist, analytics, rollup, hourly48h, perfStats, procTimings, status, cmdQ] = await Promise.all([
+      grab('/hwEvents.json'),
+      grab('/unindexed.json'),
+      grab('/dailyBrief.json'),
+      grab('/dailyBriefHistory.json'),
+      grab('/analytics.json'),
+      grab('/climateRollup.json'),
+      grab('/hourly48h.json'),
+      grab('/perfStats.json'),
+      grab('/processTimings.json'),
+      grab('/status.json'),
+      grab('/cmdQueue.json')
+    ]);
+
+    const hwEvents = normalizeHwEvents(hwRaw);
+    if (hwEvents.length) window.hwEventsList = hwEvents;
+    const validReadings = (typeof getValidSorted === 'function') ? getValidSorted() : [];
+    const briefs = Array.isArray(briefHist) ? briefHist.filter(Boolean).sort((a, b) => Number(b.generatedAt || 0) - Number(a.generatedAt || 0)) : [];
+    const unidxEntries = (unidxRaw && typeof unidxRaw === 'object')
+      ? Object.entries(unidxRaw).filter(([, v]) => v && Array.isArray(v.points)).sort((a, b) => Number(b[1].uploadEpoch || 0) - Number(a[1].uploadEpoch || 0))
+      : [];
+    const cmdQEntries = (cmdQ && typeof cmdQ === 'object') ? Object.entries(cmdQ) : [];
+
+    vaultCache = {
+      fetchedAt: Date.now(),
+      readings: validReadings,
+      hwEvents,
+      unidxEntries,
+      brief,
+      briefs,
+      analytics,
+      rollup,
+      hourly48h,
+      perfStats,
+      procTimings,
+      status,
+      cmdQEntries
+    };
+    renderVaultCleanupBanner();
+    renderVaultPane();
+    if (forceToast && typeof showToast === 'function') showToast('Firebase Data Vault refreshed');
+  }
+
+  function computeSevenDayDeletables(){
+    if (!vaultCache) return { total: 0, oldEvents: [], oldBriefs: [], oldUnidx: [], oldCmdQ: [] };
+    const cutoffMs = Date.now() - SEVEN_DAYS_MS;
+    const oldEvents = vaultCache.hwEvents.filter(e => e.epoch && Number(e.epoch) * 1000 < cutoffMs);
+    const oldBriefs = vaultCache.briefs.filter(b => b.generatedAt && Number(b.generatedAt) < cutoffMs);
+    const oldUnidx  = vaultCache.unidxEntries.filter(([, v]) => v.uploadEpoch && Number(v.uploadEpoch) * 1000 < cutoffMs);
+    const oldCmdQ   = vaultCache.cmdQEntries.filter(([, v]) => v && v.createdAt && Number(v.createdAt) < cutoffMs);
+    return {
+      total: oldEvents.length + oldBriefs.length + oldUnidx.length + oldCmdQ.length,
+      oldEvents, oldBriefs, oldUnidx, oldCmdQ
+    };
+  }
+
+  function renderVaultCleanupBanner(){
+    const banner = document.getElementById('vault-cleanup-banner');
+    const oldPill = document.getElementById('vault-old-pill');
+    const del = computeSevenDayDeletables();
+    if (oldPill){
+      oldPill.textContent = del.total > 0 ? (del.total + ' item' + (del.total === 1 ? '' : 's') + ' ≥7d old') : 'All fresh (<7d)';
+    }
+    if (!banner) return;
+    if (del.total === 0){
+      banner.style.display = 'none';
+      return;
+    }
+    const btns = [];
+    if (del.oldEvents.length) btns.push('<button type="button" class="btn-ghost" onclick="deleteVaultOldItems(\'events\')">Delete ' + del.oldEvents.length + ' Fault Logs ≥7d</button>');
+    if (del.oldBriefs.length) btns.push('<button type="button" class="btn-ghost" onclick="deleteVaultOldItems(\'briefs\')">Delete ' + del.oldBriefs.length + ' AI Briefs ≥7d</button>');
+    if (del.oldUnidx.length)  btns.push('<button type="button" class="btn-ghost" onclick="deleteVaultOldItems(\'unindexed\')">Delete ' + del.oldUnidx.length + ' Un-Indexed ≥7d</button>');
+    if (del.oldCmdQ.length)   btns.push('<button type="button" class="btn-ghost" onclick="deleteVaultOldItems(\'cmdQueue\')">Delete ' + del.oldCmdQ.length + ' Queued Cmds ≥7d</button>');
+
+    banner.style.display = 'block';
+    banner.innerHTML =
+      '<div class="vault-clean-title">Cleanup suggestion · ' + del.total + ' deletable item' + (del.total === 1 ? '' : 's') + ' older than 7 days</div>' +
+      '<div class="ota-meta" style="margin:2px 0 8px;">Nothing is deleted automatically. Your sensor readings are untouched — remove old logs only when you no longer need them:</div>' +
+      '<div class="vault-clean-actions">' + btns.join('') + '</div>';
+  }
+
+  async function deleteVaultOldItems(category){
+    const host = (typeof getHost === 'function') ? getHost() : '';
+    if (!host || !vaultCache) return;
+    const del = computeSevenDayDeletables();
+    try {
+      if (category === 'events' && del.oldEvents.length){
+        if (!confirm('Delete ' + del.oldEvents.length + ' hardware fault/boot event(s) older than 7 days from Firebase?')) return;
+        const keep = vaultCache.hwEvents.filter(e => !del.oldEvents.includes(e));
+        const obj = {};
+        keep.forEach((e, idx) => {
+          const clean = Object.assign({}, e);
+          const key = (clean._fbKey && !clean._isLegacyArr) ? clean._fbKey : ('e_' + (clean.epoch || 0) + '_' + (clean.bootId || 'k') + '_' + idx);
+          delete clean._fbKey; delete clean._isLegacyArr;
+          obj[key] = clean;
+        });
+        await fetch('https://' + host + '/hwEvents.json' + getFbAuthParam(), {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj)
+        });
+        showToast('Deleted ' + del.oldEvents.length + ' fault events ≥7d old');
+      } else if (category === 'briefs' && del.oldBriefs.length){
+        if (!confirm('Delete ' + del.oldBriefs.length + ' AI brief(s) older than 7 days from Firebase?')) return;
+        const keep = vaultCache.briefs.filter(b => !del.oldBriefs.includes(b));
+        await fetch('https://' + host + '/dailyBriefHistory.json' + getFbAuthParam(), {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(keep)
+        });
+        showToast('Deleted ' + del.oldBriefs.length + ' AI briefs ≥7d old');
+      } else if (category === 'unindexed' && del.oldUnidx.length){
+        if (!confirm('Delete ' + del.oldUnidx.length + ' un-indexed chunk(s) older than 7 days from Firebase?')) return;
+        await Promise.all(del.oldUnidx.map(([k]) =>
+          fetch('https://' + host + '/unindexed/' + encodeURIComponent(k) + '.json' + getFbAuthParam(), { method: 'DELETE' })
+        ));
+        showToast('Deleted ' + del.oldUnidx.length + ' un-indexed chunks ≥7d old');
+      } else if (category === 'cmdQueue' && del.oldCmdQ.length){
+        if (!confirm('Delete ' + del.oldCmdQ.length + ' stale queued command(s) older than 7 days?')) return;
+        await Promise.all(del.oldCmdQ.map(([k]) =>
+          fetch('https://' + host + '/cmdQueue/' + encodeURIComponent(k) + '.json' + getFbAuthParam(), { method: 'DELETE' })
+        ));
+        showToast('Deleted ' + del.oldCmdQ.length + ' stale queued commands');
+      }
+      await refreshCloudVault(false);
+    } catch(err){
+      showToast('Cleanup failed: ' + err.message);
+    }
+  }
+
+  function switchVaultTab(tab){
+    activeVaultTab = tab || 'events';
+    document.querySelectorAll('#vault-cat-tabs .ai-saved-tab').forEach(b => {
+      b.classList.toggle('active', b.dataset.vtab === activeVaultTab);
+    });
+    if (!vaultCache) refreshCloudVault(false);
+    else renderVaultPane();
+  }
+
+  function renderVaultPane(){
+    const pane = document.getElementById('vault-pane');
+    if (!pane || !vaultCache) return;
+
+    if (activeVaultTab === 'events'){
+      const evs = vaultCache.hwEvents;
+      const bootN = evs.filter(e => String(e.device).toLowerCase() === 'boot').length;
+      const dhtN  = evs.filter(e => String(e.device).toLowerCase() === 'dht22').length;
+      const rtcN  = evs.filter(e => String(e.device).toLowerCase() === 'rtc').length;
+      let html = '<div class="rollup-grid">' +
+        '<div class="rollup-box"><div class="rollup-box-title">Total Permanent Events</div><div class="rollup-box-val">' + evs.length + '</div><div class="rollup-box-sub">Size: ' + fmtKb(evs) + ' · Never auto-deleted</div></div>' +
+        '<div class="rollup-box"><div class="rollup-box-title">By Component</div><div class="rollup-box-val">DHT ' + dhtN + ' · RTC ' + rtcN + '</div><div class="rollup-box-sub">Boot / Watchdog / Brownout: <b>' + bootN + '</b></div></div></div>';
+      if (!evs.length){
+        html += '<div class="ota-meta" style="margin:0;">No hardware fault or boot events stored yet.</div>';
+      } else {
+        html += evs.slice(0, 40).map(e => {
+          const dev = String(e.device || 'hw').toUpperCase();
+          const isDown = e.state === 'down';
+          const cls = isDown ? 'err' : (dev === 'BOOT' ? 'warn' : 'ok');
+          const age = e.epoch ? ageDaysFromMs(Number(e.epoch) * 1000) : 0;
+          const ageBadge = age >= 7 ? ' <span class="status-pill warn">≥7d</span>' : '';
+          const dt = (e.epoch && Number(e.epoch) > 1600000000) ? new Date(Number(e.epoch) * 1000).toLocaleString() : ('Uptime ' + Number(e.uptimeSec || 0) + 's');
+          return '<div class="hw-ev-row"><div class="hw-ev-head"><span class="hw-ev-dev">' + escapeHtml(dev) + '</span>' +
+            '<span class="status-pill ' + cls + '">' + escapeHtml(isDown ? 'FAILED' : (dev === 'BOOT' ? 'BOOT' : 'OK')) + '</span>' + ageBadge +
+            '<span class="hw-ev-time">' + escapeHtml(dt) + '</span></div><div class="hw-ev-cause">' + escapeHtml(e.cause || '—') + '</div></div>';
+        }).join('');
+      }
+      pane.innerHTML = html;
+      return;
+    }
+
+    if (activeVaultTab === 'readings'){
+      const r = vaultCache.readings;
+      const first = r.length ? new Date(r[0].epochMs).toLocaleString() : '—';
+      const last  = r.length ? new Date(r[r.length - 1].epochMs).toLocaleString() : '—';
+      const spanD = r.length >= 2 ? ((r[r.length - 1].epochMs - r[0].epochMs) / 86400000).toFixed(1) : '0';
+      pane.innerHTML = '<div class="rollup-grid">' +
+        '<div class="rollup-box"><div class="rollup-box-title">Indexed Readings (/readings)</div><div class="rollup-box-val">' + r.length.toLocaleString() + ' pts</div><div class="rollup-box-sub">Span: <b>' + spanD + ' days</b> · Loaded window</div></div>' +
+        '<div class="rollup-box"><div class="rollup-box-title">Time Coverage</div><div class="rollup-box-val">' + escapeHtml(last) + '</div><div class="rollup-box-sub">Oldest: ' + escapeHtml(first) + '</div></div></div>' +
+        '<div class="ota-meta" style="margin:0;">Sensor readings are preserved permanently in Firebase <code>/readings</code> and are never suggested for automatic deletion. Use <b>Download Full Firebase (.json)</b> above for an offline backup.</div>';
+      return;
+    }
+
+    if (activeVaultTab === 'unindexed'){
+      const u = vaultCache.unidxEntries;
+      if (!u.length){
+        pane.innerHTML = '<div class="ota-meta" style="margin:0;">No un-indexed sessions sitting in Firebase <code>/unindexed</code>.</div>';
+        return;
+      }
+      pane.innerHTML = u.map(([k, v]) => {
+        const dt = v.uploadEpoch ? new Date(Number(v.uploadEpoch) * 1000).toLocaleString() : '—';
+        const age = v.uploadEpoch ? ageDaysFromMs(Number(v.uploadEpoch) * 1000) : 0;
+        return '<div class="hw-ev-row"><div class="hw-ev-head"><span class="hw-ev-dev">' + escapeHtml(k) + '</span>' +
+          '<span class="status-pill warn">' + (v.points ? v.points.length : 0) + ' pts</span>' +
+          (age >= 7 ? '<span class="status-pill err">≥7d old</span>' : '') +
+          '<span class="hw-ev-time">' + escapeHtml(dt) + '</span></div>' +
+          '<div class="hw-ev-cause">Boot: ' + escapeHtml(v.bootId || '—') + ' · Place or discard from Graphs → Un-Indexed Data Recovery.</div></div>';
+      }).join('');
+      return;
+    }
+
+    if (activeVaultTab === 'briefs'){
+      const b = vaultCache.briefs;
+      if (!b.length){
+        pane.innerHTML = '<div class="ota-meta" style="margin:0;">No archived Gemini AI briefs in <code>/dailyBriefHistory</code> yet.</div>';
+        return;
+      }
+      pane.innerHTML = b.map(item => {
+        const dt = item.generatedAt ? new Date(Number(item.generatedAt)).toLocaleString() : (item.day || '');
+        const age = item.generatedAt ? ageDaysFromMs(Number(item.generatedAt)) : 0;
+        return '<div class="hw-ev-row"><div class="hw-ev-head"><span class="hw-ev-dev">' + escapeHtml(item.day || 'Brief') + '</span>' +
+          '<span class="status-pill ok">' + escapeHtml(item.model || 'Gemini') + '</span>' +
+          (age >= 7 ? '<span class="status-pill warn">≥7d old</span>' : '') +
+          '<span class="hw-ev-time">' + escapeHtml(dt) + '</span></div>' +
+          '<div class="hw-ev-cause">' + escapeHtml(String(item.text || '').slice(0, 180)) + (String(item.text || '').length > 180 ? '…' : '') + '</div></div>';
+      }).join('');
+      return;
+    }
+
+    // 'rollups' tab
+    const nodes = [
+      ['/analytics', vaultCache.analytics, '7 live psychrometric & statistical metrics'],
+      ['/climateRollup', vaultCache.rollup, 'Weekly & 30-day low-res climate rollup'],
+      ['/hourly48h', vaultCache.hourly48h, 'ESP32 48-hour hourly ring buffer'],
+      ['/perfStats', vaultCache.perfStats, 'ESP32 sync compute & upload EWMA'],
+      ['/processTimings', vaultCache.procTimings, 'Per-process cloud ETA predictions'],
+      ['/status', vaultCache.status, 'Latest ESP32 health, RTC & firmware state'],
+      ['/cmdQueue', vaultCache.cmdQEntries.length ? vaultCache.cmdQEntries : null, 'Queued offline cloud commands (' + vaultCache.cmdQEntries.length + ')']
+    ];
+    pane.innerHTML = '<table class="rollup-table"><thead><tr><th>Firebase Path</th><th>Size</th><th>Purpose</th></tr></thead><tbody>' +
+      nodes.map(([p, obj, desc]) =>
+        '<tr><td><code>' + escapeHtml(p) + '</code></td><td>' + (obj ? fmtKb(obj) : 'empty') + '</td><td>' + escapeHtml(desc) + '</td></tr>'
+      ).join('') + '</tbody></table>';
+  }
+
+  async function downloadFullFirebaseBackup(){
+    const host = (typeof getHost === 'function') ? getHost() : '';
+    const btn = document.getElementById('btn-dl-full-fb');
+    if (!host){ if (typeof showToast === 'function') showToast('Set Firebase RTDB host first'); return; }
+    if (btn){ btn.disabled = true; btn.textContent = 'Downloading Full DB…'; }
+    try {
+      const res = await fetch(appendAuthParam('https://' + host + '/.json'), { cache: 'no-store' });
+      if (!res.ok) throw new Error('Firebase HTTP ' + res.status);
+      const rawText = await res.text();
+      const blob = new Blob([rawText], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'room-logger-firebase-full-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      if (typeof showToast === 'function') showToast('Downloaded full Firebase backup (' + (blob.size / 1024).toFixed(1) + ' KB)');
+    } catch(err){
+      if (typeof showToast === 'function') showToast('Full backup failed: ' + err.message);
+    } finally {
+      if (btn){ btn.disabled = false; btn.textContent = 'Download Full Firebase (.json)'; }
+    }
+  }
+
+  window.refreshCloudVault = refreshCloudVault;
+  window.switchVaultTab = switchVaultTab;
+  window.deleteVaultOldItems = deleteVaultOldItems;
+  window.downloadFullFirebaseBackup = downloadFullFirebaseBackup;
+
+  setTimeout(() => { refreshCloudVault(false); }, 3100);
 
   // Expose globally
   window.fetchHwEvents = fetchHwEvents;
