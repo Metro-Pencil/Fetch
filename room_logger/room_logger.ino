@@ -1779,8 +1779,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.16.6"
-#define FW_BUILD   21
+#define FW_VERSION "3.17.0"
+#define FW_BUILD   22
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -2679,7 +2679,7 @@ bool publishPerfStatsToFirebase(unsigned long epoch, unsigned long computeMs, un
 const char* HW_EVENTS_FILE   = "/hw_events.txt";
 const char* UNINDEXED_FILE   = "/unindexed.txt";
 const char* LAST_EPOCH_FILE  = "/last_epoch.txt";
-const int   MAX_HW_EVENTS    = 50;
+const int   MAX_HW_EVENTS    = 100;
 String currentBootId         = "";
 unsigned long lastKnownGoodEpoch = 0;
 bool dhtFaultActive          = false;
@@ -2779,6 +2779,7 @@ void logHwEvent(const char* device, const char* state, const String& cause, unsi
 
 bool syncHwEventsToFirebase() {
   if (!hwEventsDirty || !fsReady || WiFi.status() != WL_CONNECTED) return false;
+  ScopedCpuBoost cpuBoost;
   String fbHost, fbAuth;
   if (xSemaphoreTake(settingsMutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
   fbHost = currentFirebaseHost;
@@ -2786,13 +2787,20 @@ bool syncHwEventsToFirebase() {
   xSemaphoreGive(settingsMutex);
   if (fbHost.length() == 0) return false;
 
-  String json = "[";
+  // Build permanent append-only PATCH object keyed by unique event ID so historical
+  // boot/brownout/watchdog/RTC/DHT22 events in Firebase are NEVER overwritten.
+  String json;
+  json.reserve(4096);
+  json = "{";
   int n = 0;
+  time_t nowSec = time(nullptr);
+  unsigned long fallbackEp = ((unsigned long)nowSec >= MIN_VALID_EPOCH) ? (unsigned long)nowSec : 0;
+
   if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
     if (LittleFS.exists(HW_EVENTS_FILE)) {
       File rf = LittleFS.open(HW_EVENTS_FILE, "r");
       if (rf) {
-        while (rf.available()) {
+        while (rf.available() && n < 40) {
           String l = rf.readStringUntil('\n');
           l.trim();
           if (l.length() < 5) continue;
@@ -2803,11 +2811,24 @@ bool syncHwEventsToFirebase() {
           int p5 = l.indexOf('|', p4 + 1);
           int p6 = l.indexOf('|', p5 + 1);
           if (p6 < 0) continue;
+          String bid = l.substring(0, p1);
+          unsigned long ep = strtoul(l.substring(p1 + 1, p2).c_str(), nullptr, 10);
+          unsigned long up = strtoul(l.substring(p2 + 1, p3).c_str(), nullptr, 10);
+          // Backfill wall-clock timestamp if the event occurred earlier in this exact boot before NTP resolved
+          if (ep < MIN_VALID_EPOCH && bid == currentBootId && fallbackEp >= MIN_VALID_EPOCH) {
+            unsigned long upNow = millis() / 1000UL;
+            if (upNow >= up && fallbackEp > (upNow - up)) ep = fallbackEp - (upNow - up);
+          }
+          String dev   = l.substring(p3 + 1, p4);
+          String state = l.substring(p4 + 1, p5);
+          String downS = l.substring(p5 + 1, p6);
+          String cause = l.substring(p6 + 1);
+          String evKey = "e_" + String(ep > 0 ? ep : fallbackEp) + "_" + bid + "_" + String(up) + "_" + String(n);
           if (n > 0) json += ",";
-          json += "{\"bootId\":\"" + l.substring(0, p1) + "\",\"epoch\":" + l.substring(p1 + 1, p2) +
-                  ",\"uptimeSec\":" + l.substring(p2 + 1, p3) + ",\"device\":\"" + l.substring(p3 + 1, p4) +
-                  "\",\"state\":\"" + l.substring(p4 + 1, p5) + "\",\"downtimeSec\":" + l.substring(p5 + 1, p6) +
-                  ",\"cause\":\"" + l.substring(p6 + 1) + "\"}";
+          json += "\"" + evKey + "\":{\"bootId\":\"" + bid + "\",\"epoch\":" + String(ep) +
+                  ",\"uptimeSec\":" + String(up) + ",\"device\":\"" + dev +
+                  "\",\"state\":\"" + state + "\",\"downtimeSec\":" + downS +
+                  ",\"cause\":\"" + cause + "\"}";
           n++;
         }
         rf.close();
@@ -2815,7 +2836,7 @@ bool syncHwEventsToFirebase() {
     }
     if (fsMutex != NULL) xSemaphoreGive(fsMutex);
   }
-  json += "]";
+  json += "}";
   if (n == 0) { hwEventsDirty = false; return true; }
 
   String url = "https://" + fbHost + "/hwEvents.json";
@@ -2832,14 +2853,19 @@ bool syncHwEventsToFirebase() {
     http.setTimeout(10000);
     if (http.begin(client, url)) {
       http.addHeader("Content-Type", "application/json");
-      code = http.PUT(json);
+      code = http.PATCH(json);
       http.end();
     }
   }
   if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
   if (code == 200) {
-    hwEventsDirty = false;
-    Serial.println("[HwEvent] Synced " + String(n) + " hardware fault/recovery events to /hwEvents.json");
+    // Clear local LittleFS spool now that these events are permanently stored in Firebase
+    if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+      LittleFS.remove(HW_EVENTS_FILE);
+      hwEventsDirty = false;
+      if (fsMutex != NULL) xSemaphoreGive(fsMutex);
+    }
+    Serial.println("[HwEvent] Permanently appended " + String(n) + " events to Firebase /hwEvents.json");
     return true;
   }
   return false;
