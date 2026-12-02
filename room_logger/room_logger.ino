@@ -2934,7 +2934,7 @@ bool uploadUnindexedSessionsToFirebase(unsigned long nowEpoch) {
   const int CHUNK_MAX = 250;
   bool anyUploaded = false;
   for (int pass = 0; pass < 64; pass++) {
-    esp_task_wdt_reset();
+    yield();
     String sessBootId = "";
     String sessPrevBoot = "";
     unsigned long sessBootSeq = 0;
