@@ -214,110 +214,161 @@ window.hwEventsList = [];
     }
 
     const tpl = buildDiurnalTemplate(validReadings);
-    // Downsample unindexed points to at most 40 evenly spaced points for fast scoring
     const stride = Math.max(1, Math.floor(sortedPts.length / 72));
     const samplePts = sortedPts.filter((_, i) => i % stride === 0 || i === sortedPts.length - 1);
-    const headPts = samplePts.slice(0, Math.min(5, samplePts.length)).map(p => ({ x: p.relSec, t: p.t, h: p.h }));
-    const tailPts = samplePts.slice(-Math.min(5, samplePts.length)).map(p => ({ x: p.relSec, t: p.t, h: p.h }));
-    const headSlopeT = linearSlope(headPts, 't');
-    const tailSlopeT = linearSlope(tailPts, 't');
+
+    // Head & tail 30-min local slopes in BOTH temperature and humidity for C1 Hermite boundary continuity
+    const headWin = sortedPts.filter(p => p.relSec <= firstRel + 1800).map(p => ({ x: p.relSec, t: p.t, h: p.h }));
+    const tailWin = sortedPts.filter(p => p.relSec >= lastRel - 1800).map(p => ({ x: p.relSec, t: p.t, h: p.h }));
+    const headSlopeT = linearSlope(headWin, 't');
+    const headSlopeH = linearSlope(headWin, 'h');
+    const tailSlopeT = linearSlope(tailWin, 't');
+    const tailSlopeH = linearSlope(tailWin, 'h');
+
+    // Noise-resistant 5-min head/tail averages
+    const headSlice = sortedPts.filter(p => p.relSec <= firstRel + 300);
+    const tailSlice = sortedPts.filter(p => p.relSec >= lastRel - 300);
+    const headT = headSlice.reduce((a, p) => a + p.t, 0) / headSlice.length;
+    const headH = headSlice.reduce((a, p) => a + p.h, 0) / headSlice.length;
+    const tailT = tailSlice.reduce((a, p) => a + p.t, 0) / tailSlice.length;
+    const tailH = tailSlice.reduce((a, p) => a + p.h, 0) / tailSlice.length;
+
+    // Multi-segment slopes (up to 4 sub-windows) comparing BOTH T and H slopes against diurnal template
+    const numSegs = Math.min(4, Math.max(1, Math.floor(spanSec / 3600)));
+    const segSlopes = [];
+    for (let s = 0; s < numSegs; s++){
+      const rA = firstRel + (s / numSegs) * spanSec;
+      const rB = firstRel + ((s + 1) / numSegs) * spanSec;
+      const sub = samplePts.filter(p => p.relSec >= rA && p.relSec <= rB).map(p => ({ x: p.relSec, t: p.t, h: p.h }));
+      if (sub.length >= 2){
+        segSlopes.push({
+          midRelOffset: ((rA + rB) / 2) - firstRel,
+          sT: linearSlope(sub, 't'),
+          sH: linearSlope(sub, 'h')
+        });
+      }
+    }
+
+    function scoreAt(g, t0, bMeta){
+      const tEnd = t0 + spanSec;
+
+      // 1. C1 Hermite Boundary Continuity (fixes 1/sqrt(dtH) edge-snap bias)
+      let bSum = 0, bCnt = 0;
+      if (g.before){
+        const dtH = Math.max(0.02, (t0 - g.before.ep) / 3600);
+        const effSlopeT = bMeta.beforeSlopeT !== null ? 0.5 * (bMeta.beforeSlopeT + headSlopeT) : headSlopeT;
+        const effSlopeH = bMeta.beforeSlopeH !== null ? 0.5 * (bMeta.beforeSlopeH + headSlopeH) : headSlopeH;
+        const clampedDt = Math.min(dtH, 2.5);
+        const resT = headT - (g.before.t + effSlopeT * clampedDt);
+        const resH = headH - (g.before.h + effSlopeH * clampedDt);
+        bSum += Math.exp(-0.5 * ((resT / 0.85) ** 2 + (resH / 4.2) ** 2));
+        bCnt++;
+      }
+      if (g.after){
+        const dtH = Math.max(0.02, (g.after.ep - tEnd) / 3600);
+        const effSlopeT = bMeta.afterSlopeT !== null ? 0.5 * (bMeta.afterSlopeT + tailSlopeT) : tailSlopeT;
+        const effSlopeH = bMeta.afterSlopeH !== null ? 0.5 * (bMeta.afterSlopeH + tailSlopeH) : tailSlopeH;
+        const clampedDt = Math.min(dtH, 2.5);
+        const resT = tailT - (g.after.t - effSlopeT * clampedDt);
+        const resH = tailH - (g.after.h - effSlopeH * clampedDt);
+        bSum += Math.exp(-0.5 * ((resT / 0.85) ** 2 + (resH / 4.2) ** 2));
+        bCnt++;
+      }
+      const boundaryScore = bCnt > 0 ? (bSum / bCnt) : 0.55;
+
+      // 2. Multi-Segment Diurnal Slope Match (both Temperature & Humidity)
+      let slSum = 0, slCnt = 0;
+      for (const seg of segSlopes){
+        const dMid = interpDiurnal(tpl, t0 + seg.midRelOffset);
+        if (!dMid) continue;
+        const scT = Math.exp(-Math.abs(seg.sT - dMid.slopeT) / 0.75);
+        const scH = Math.exp(-Math.abs(seg.sH - dMid.slopeH) / 3.5);
+        slSum += 0.5 * scT + 0.5 * scH;
+        slCnt++;
+      }
+      const slopeScore = slCnt > 0 ? (slSum / slCnt) : 0.5;
+
+      // 3. Diurnal T/H cross-correlation + RMSE score
+      const obsT = [], expT = [], obsH = [], expH = [];
+      let zErrSum = 0, zErrN = 0;
+      for (const p of samplePts){
+        const ep = t0 + (p.relSec - firstRel);
+        const d = interpDiurnal(tpl, ep);
+        if (!d) continue;
+        obsT.push(p.t); expT.push(d.mT);
+        obsH.push(p.h); expH.push(d.mH);
+        zErrSum += Math.abs(p.t - d.mT) / d.sT + Math.abs(p.h - d.mH) / d.sH;
+        zErrN += 2;
+      }
+      let diurnalScore = 0.5;
+      if (zErrN > 0){
+        const rmsePart = Math.exp(-0.35 * (zErrSum / zErrN));
+        const corrPart = obsT.length >= 4 ? (0.5 + 0.25 * pearson(obsT, expT) + 0.25 * pearson(obsH, expH)) : 0.5;
+        diurnalScore = 0.55 * rmsePart + 0.45 * corrPart;
+      }
+
+      // 4. Gap-fit ratio
+      const gapDur = Math.max(spanSec, g.gEnd - g.gStart);
+      const fitScore = Math.min(1, spanSec / gapDur);
+
+      const total = 0.40 * boundaryScore + 0.22 * slopeScore + 0.28 * diurnalScore + 0.10 * fitScore;
+      return {
+        startEpoch: Math.round(t0),
+        endEpoch: Math.round(tEnd),
+        firstRel,
+        rawScore: total,
+        confidencePct: Math.round(Math.max(5, Math.min(99, total * 100))),
+        boundaryPct: Math.round(boundaryScore * 100),
+        slopePct: Math.round(slopeScore * 100),
+        diurnalPct: Math.round(diurnalScore * 100),
+        gapStart: g.gStart,
+        gapEnd: g.gEnd,
+        beforePt: g.before,
+        afterPt: g.after
+      };
+    }
 
     const candidates = [];
     for (const g of gaps){
       const minT0 = g.gStart + 30;
       const maxT0 = Math.max(minT0, g.gEnd - spanSec - 30);
-      const stepSec = Math.max(300, Math.floor((maxT0 - minT0) / 160)); // 5-min resolution up to 160 probes per gap
+      const stepSec = Math.max(180, Math.floor((maxT0 - minT0) / 180)); // 3-min coarse scan
 
-      // Compute boundary slopes from indexed readings adjacent to this gap
-      let beforeSlopeT = null, afterSlopeT = null;
+      let beforeSlopeT = null, beforeSlopeH = null, afterSlopeT = null, afterSlopeH = null;
       if (g.before){
-        const bSlice = indexed.filter(r => r.ep <= g.before.ep && r.ep >= g.before.ep - 3600).slice(-6).map(r => ({ x: r.ep, t: r.t, h: r.h }));
-        if (bSlice.length >= 2) beforeSlopeT = linearSlope(bSlice, 't');
+        const bSlice = indexed.filter(r => r.ep <= g.before.ep && r.ep >= g.before.ep - 2400).map(r => ({ x: r.ep, t: r.t, h: r.h }));
+        if (bSlice.length >= 2){ beforeSlopeT = linearSlope(bSlice, 't'); beforeSlopeH = linearSlope(bSlice, 'h'); }
       }
       if (g.after){
-        const aSlice = indexed.filter(r => r.ep >= g.after.ep && r.ep <= g.after.ep + 3600).slice(0, 6).map(r => ({ x: r.ep, t: r.t, h: r.h }));
-        if (aSlice.length >= 2) afterSlopeT = linearSlope(aSlice, 't');
+        const aSlice = indexed.filter(r => r.ep >= g.after.ep && r.ep <= g.after.ep + 2400).map(r => ({ x: r.ep, t: r.t, h: r.h }));
+        if (aSlice.length >= 2){ afterSlopeT = linearSlope(aSlice, 't'); afterSlopeH = linearSlope(aSlice, 'h'); }
       }
+      const bMeta = { beforeSlopeT, beforeSlopeH, afterSlopeT, afterSlopeH };
 
-      const testStarts = new Set([minT0, maxT0]);
-      for (let t0 = minT0; t0 <= maxT0; t0 += stepSec) testStarts.add(t0);
+      const coarse = [];
+      for (let t0 = minT0; t0 <= maxT0; t0 += stepSec) coarse.push(scoreAt(g, t0, bMeta));
+      if (!coarse.length || coarse[coarse.length - 1].startEpoch !== Math.round(maxT0)) coarse.push(scoreAt(g, maxT0, bMeta));
 
-      for (const t0 of testStarts){
-        const tEnd = t0 + spanSec;
-
-        // 1. Boundary continuity score (0..1)
-        let bSum = 0, bCnt = 0;
-        if (g.before){
-          const dtH = Math.max(0.15, (t0 - g.before.ep) / 3600);
-          const dT = Math.abs(sortedPts[0].t - g.before.t) / Math.sqrt(dtH);
-          const dH = Math.abs(sortedPts[0].h - g.before.h) / Math.sqrt(dtH);
-          bSum += Math.exp(-0.5 * ((dT / 1.8) ** 2 + (dH / 7.5) ** 2));
-          bCnt++;
+      // 1-minute fine refinement around top 3 coarse peaks per gap
+      coarse.sort((a, b) => b.rawScore - a.rawScore);
+      const seeds = [];
+      for (const c of coarse){
+        if (seeds.every(s => Math.abs(s.startEpoch - c.startEpoch) >= 1200)){
+          seeds.push(c);
+          if (seeds.length >= 3) break;
         }
-        if (g.after){
-          const dtH = Math.max(0.15, (g.after.ep - tEnd) / 3600);
-          const dT = Math.abs(sortedPts[sortedPts.length - 1].t - g.after.t) / Math.sqrt(dtH);
-          const dH = Math.abs(sortedPts[sortedPts.length - 1].h - g.after.h) / Math.sqrt(dtH);
-          bSum += Math.exp(-0.5 * ((dT / 1.8) ** 2 + (dH / 7.5) ** 2));
-          bCnt++;
+      }
+      const tested = new Set(coarse.map(c => c.startEpoch));
+      candidates.push(...coarse);
+      for (const s of seeds){
+        const lo = Math.max(minT0, s.startEpoch - 900);
+        const hi = Math.min(maxT0, s.startEpoch + 900);
+        for (let t0 = lo; t0 <= hi; t0 += 60){
+          const r = Math.round(t0);
+          if (tested.has(r)) continue;
+          tested.add(r);
+          candidates.push(scoreAt(g, r, bMeta));
         }
-        const boundaryScore = bCnt > 0 ? (bSum / bCnt) : 0.55;
-
-        // 2. Slope match score (boundary slopes + diurnal expected slope) (0..1)
-        let slSum = 0, slCnt = 0;
-        if (beforeSlopeT !== null){
-          slSum += Math.exp(-Math.abs(headSlopeT - beforeSlopeT) / 1.5);
-          slCnt++;
-        }
-        if (afterSlopeT !== null){
-          slSum += Math.exp(-Math.abs(tailSlopeT - afterSlopeT) / 1.5);
-          slCnt++;
-        }
-        const midTpl = interpDiurnal(tpl, (t0 + tEnd) / 2);
-        if (midTpl){
-          const segSlopeT = linearSlope(samplePts.map(p => ({ x: p.relSec, t: p.t, h: p.h })), 't');
-          slSum += Math.exp(-Math.abs(segSlopeT - midTpl.slopeT) / 1.2);
-          slCnt++;
-        }
-        const slopeScore = slCnt > 0 ? (slSum / slCnt) : 0.5;
-
-        // 3. Diurnal T/H cross-correlation + RMSE score (0..1)
-        const obsT = [], expT = [], obsH = [], expH = [];
-        let zErrSum = 0, zErrN = 0;
-        for (const p of samplePts){
-          const ep = t0 + (p.relSec - firstRel);
-          const d = interpDiurnal(tpl, ep);
-          if (!d) continue;
-          obsT.push(p.t); expT.push(d.mT);
-          obsH.push(p.h); expH.push(d.mH);
-          zErrSum += Math.abs(p.t - d.mT) / d.sT + Math.abs(p.h - d.mH) / d.sH;
-          zErrN += 2;
-        }
-        let diurnalScore = 0.5;
-        if (zErrN > 0){
-          const rmsePart = Math.exp(-0.35 * (zErrSum / zErrN));
-          const corrPart = obsT.length >= 4 ? (0.5 + 0.25 * pearson(obsT, expT) + 0.25 * pearson(obsH, expH)) : 0.5;
-          diurnalScore = 0.65 * rmsePart + 0.35 * corrPart;
-        }
-
-        // 4. Gap-fit ratio (0..1)
-        const gapDur = Math.max(spanSec, g.gEnd - g.gStart);
-        const fitScore = Math.min(1, spanSec / gapDur);
-
-        const total = 0.35 * boundaryScore + 0.25 * slopeScore + 0.30 * diurnalScore + 0.10 * fitScore;
-        candidates.push({
-          startEpoch: Math.round(t0),
-          endEpoch: Math.round(tEnd),
-          firstRel,
-          confidencePct: Math.round(Math.max(5, Math.min(99, total * 100))),
-          boundaryPct: Math.round(boundaryScore * 100),
-          slopePct: Math.round(slopeScore * 100),
-          diurnalPct: Math.round(diurnalScore * 100),
-          gapStart: g.gStart,
-          gapEnd: g.gEnd,
-          beforePt: g.before,
-          afterPt: g.after
-        });
       }
     }
 
@@ -329,6 +380,7 @@ window.hwEventsList = [];
         startEpoch: exactStart,
         endEpoch: Math.round(exactStart + spanSec),
         firstRel,
+        rawScore: 1.0,
         confidencePct: 100,
         boundaryPct: 100,
         slopePct: 100,
@@ -336,8 +388,8 @@ window.hwEventsList = [];
         exactSameBoot: true
       });
     }
-    // Deduplicate local maxima separated by >= 30 min and return Top 3
-    candidates.sort((a, b) => b.confidencePct - a.confidencePct);
+    // Sort by full floating-point rawScore (fixes integer rounding tie-break left bias)
+    candidates.sort((a, b) => b.rawScore - a.rawScore);
     for (const c of candidates){
       if (top.every(t => Math.abs(t.startEpoch - c.startEpoch) >= 1800)){
         top.push(c);
