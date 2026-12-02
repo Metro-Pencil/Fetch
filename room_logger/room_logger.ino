@@ -1779,8 +1779,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.17.0"
-#define FW_BUILD   22
+#define FW_VERSION "3.20.0"
+#define FW_BUILD   23
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -2679,8 +2679,11 @@ bool publishPerfStatsToFirebase(unsigned long epoch, unsigned long computeMs, un
 const char* HW_EVENTS_FILE   = "/hw_events.txt";
 const char* UNINDEXED_FILE   = "/unindexed.txt";
 const char* LAST_EPOCH_FILE  = "/last_epoch.txt";
+const char* BOOT_SEQ_FILE    = "/boot_seq.txt";
 const int   MAX_HW_EVENTS    = 100;
 String currentBootId         = "";
+String prevBootId            = "";
+unsigned long currentBootSeq = 1;
 unsigned long lastKnownGoodEpoch = 0;
 bool dhtFaultActive          = false;
 unsigned long dhtFaultStartMs = 0;
@@ -2704,6 +2707,26 @@ static void initBootIdAndLastEpoch() {
         if (ep >= MIN_VALID_EPOCH) lastKnownGoodEpoch = ep;
         f.close();
       }
+    }
+    if (LittleFS.exists(BOOT_SEQ_FILE)) {
+      File bf = LittleFS.open(BOOT_SEQ_FILE, "r");
+      if (bf) {
+        String bs = bf.readStringUntil('\n');
+        bs.trim();
+        int sep = bs.indexOf('|');
+        if (sep > 0) {
+          unsigned long prevSeq = strtoul(bs.substring(0, sep).c_str(), nullptr, 10);
+          currentBootSeq = prevSeq + 1;
+          prevBootId = bs.substring(sep + 1);
+          prevBootId.trim();
+        }
+        bf.close();
+      }
+    }
+    File bwf = LittleFS.open(BOOT_SEQ_FILE, "w");
+    if (bwf) {
+      bwf.printf("%lu|%s\n", currentBootSeq, currentBootId.c_str());
+      bwf.close();
     }
     if (LittleFS.exists(UNINDEXED_FILE)) unindexedDirty = true;
     if (LittleFS.exists(HW_EVENTS_FILE)) hwEventsDirty = true;
@@ -2761,11 +2784,18 @@ void logHwEvent(const char* device, const char* state, const String& cause, unsi
         rf.close();
       }
     }
-    if (count < MAX_HW_EVENTS) {
-      lines[count++] = line;
-    } else {
-      for (int i = 1; i < MAX_HW_EVENTS; i++) lines[i - 1] = lines[i];
-      lines[MAX_HW_EVENTS - 1] = line;
+    bool dedupBrownout = false;
+    if (count > 0 && cause.indexOf("Brownout") >= 0 && lines[count - 1].indexOf("Brownout") >= 0) {
+      lines[count - 1] = line;
+      dedupBrownout = true;
+    }
+    if (!dedupBrownout) {
+      if (count < MAX_HW_EVENTS) {
+        lines[count++] = line;
+      } else {
+        for (int i = 1; i < MAX_HW_EVENTS; i++) lines[i - 1] = lines[i];
+        lines[MAX_HW_EVENTS - 1] = line;
+      }
     }
     File wf = LittleFS.open(HW_EVENTS_FILE, "w");
     if (wf) {
@@ -2800,7 +2830,7 @@ bool syncHwEventsToFirebase() {
     if (LittleFS.exists(HW_EVENTS_FILE)) {
       File rf = LittleFS.open(HW_EVENTS_FILE, "r");
       if (rf) {
-        while (rf.available() && n < 40) {
+        while (rf.available() && n < 100) {
           String l = rf.readStringUntil('\n');
           l.trim();
           if (l.length() < 5) continue;
@@ -2879,7 +2909,7 @@ void recordUnindexedSample(unsigned long relSec, float temp, float hum) {
     File f = LittleFS.open(UNINDEXED_FILE, "a");
     if (f) {
       if (f.size() < 65536) {
-        f.printf("%s,%lu,%.1f,%.1f,%lu\n", currentBootId.c_str(), relSec, temp, hum, lastKnownGoodEpoch);
+        f.printf("%s,%lu,%.1f,%.1f,%lu,%lu,%s\n", currentBootId.c_str(), relSec, temp, hum, lastKnownGoodEpoch, currentBootSeq, prevBootId.length() ? prevBootId.c_str() : "-");
         unindexedDirty = true;
       }
       f.close();
@@ -2903,8 +2933,11 @@ bool uploadUnindexedSessionsToFirebase(unsigned long nowEpoch) {
   // NEVER overwrite earlier chunks. Also records exactBootEpoch when uploaded during the same boot.
   const int CHUNK_MAX = 250;
   bool anyUploaded = false;
-  for (int pass = 0; pass < 12; pass++) {
+  for (int pass = 0; pass < 64; pass++) {
+    esp_task_wdt_reset();
     String sessBootId = "";
+    String sessPrevBoot = "";
+    unsigned long sessBootSeq = 0;
     unsigned long sessLastKnown = 0;
     unsigned long firstRelSec = 0;
     bool hasFirstRel = false;
@@ -2923,11 +2956,16 @@ bool uploadUnindexedSessionsToFirebase(unsigned long nowEpoch) {
             String l = rf.readStringUntil('\n');
             l.trim();
             if (l.length() < 8) continue;
-            char bid[24];
-            unsigned long rSec = 0, lke = 0;
+            char bid[24] = {0}, pbid[24] = {0};
+            unsigned long rSec = 0, lke = 0, bseq = 0;
             float tv = 0, hv = 0;
-            if (sscanf(l.c_str(), "%23[^,],%lu,%f,%f,%lu", bid, &rSec, &tv, &hv, &lke) == 5) {
-              if (sessBootId.length() == 0) sessBootId = String(bid);
+            int parsed = sscanf(l.c_str(), "%23[^,],%lu,%f,%f,%lu,%lu,%23s", bid, &rSec, &tv, &hv, &lke, &bseq, pbid);
+            if (parsed >= 5) {
+              if (sessBootId.length() == 0) {
+                sessBootId = String(bid);
+                if (parsed >= 6) sessBootSeq = bseq;
+                if (parsed >= 7 && strcmp(pbid, "-") != 0) sessPrevBoot = String(pbid);
+              }
               if (String(bid) != sessBootId || ptsCount >= CHUNK_MAX) {
                 splitPos = lineStart;
                 break;
@@ -2958,8 +2996,10 @@ bool uploadUnindexedSessionsToFirebase(unsigned long nowEpoch) {
     unsigned long exactBootEp = (sessBootId == currentBootId && nowEpoch > upNow) ? (nowEpoch - upNow) : 0;
 
     String payload;
-    payload.reserve(ptsJson.length() + 220);
+    payload.reserve(ptsJson.length() + 280);
     payload = "{\"bootId\":\"" + sessBootId + "\",\"chunkKey\":\"" + nodeKey +
+              "\",\"bootSeq\":" + String(sessBootSeq) +
+              ",\"prevBootId\":\"" + sessPrevBoot +
               "\",\"lastKnownEpoch\":" + String(sessLastKnown) +
               ",\"uploadEpoch\":" + String(nowEpoch) +
               ",\"exactBootEpoch\":" + String(exactBootEp) +
