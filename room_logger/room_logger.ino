@@ -3367,33 +3367,33 @@ bool runEspChaosTest(unsigned long nowEpoch, bool isAuto) {
   String runId = "chaos_" + String(nowEpoch);
   String payload;
   payload.reserve(6500);
-  payload = "{"id":"" + runId + "","cosmetic":true,"synthetic":true,"source":"" + String(isAuto ? "esp32_auto" : "esp32_manual") +
-            "","createdAt":" + String(nowEpoch) + ","gBeforeEp":" + String(gBeforeEp) + ","gAfterEp":" + String(gAfterEp) +
-            ","meanErrSec":" + String(meanErrSec, 1) + ","actualAccuracyPct":" + String(actualAccPct, 1) +
-            ","droppedPoints":" + String(hole1 + hole2 + hole3 + hole4) +
-            ","cosmeticFaults":[" +
-              "{"cosmetic":true,"device":"rtc","cause":"COSMETIC TEST: Simulated RTC failure (epoch=0) & No NTP","ep":" + String(gBeforeEp + 10) + "}," +
-              "{"cosmetic":true,"device":"dht22","cause":"COSMETIC TEST: Simulated DHT22 NaN/timeout (145s bus recovery)","ep":" + String(snap[cStartIdx[0]].ep) + "}," +
-              "{"cosmetic":true,"device":"boot","cause":"COSMETIC TEST: Simulated Brownout + Int Watchdog storm + dropped chunks","ep":" + String(snap[cStartIdx[1]].ep) + "}" +
-            "],"groundTruth":[";
+  payload = "{\"id\":\"" + runId + "\",\"cosmetic\":true,\"synthetic\":true,\"source\":\"" + String(isAuto ? "esp32_auto" : "esp32_manual") +
+            "\",\"createdAt\":" + String(nowEpoch) + ",\"gBeforeEp\":" + String(gBeforeEp) + ",\"gAfterEp\":" + String(gAfterEp) +
+            ",\"meanErrSec\":" + String(meanErrSec, 1) + ",\"actualAccuracyPct\":" + String(actualAccPct, 1) +
+            ",\"droppedPoints\":" + String(hole1 + hole2 + hole3 + hole4) +
+            ",\"cosmeticFaults\":[" +
+              "{\"cosmetic\":true,\"device\":\"rtc\",\"cause\":\"COSMETIC TEST: Simulated RTC failure (epoch=0) & No NTP\",\"ep\":" + String(gBeforeEp + 10) + "}," +
+              "{\"cosmetic\":true,\"device\":\"dht22\",\"cause\":\"COSMETIC TEST: Simulated DHT22 NaN/timeout (145s bus recovery)\",\"ep\":" + String(snap[cStartIdx[0]].ep) + "}," +
+              "{\"cosmetic\":true,\"device\":\"boot\",\"cause\":\"COSMETIC TEST: Simulated Brownout + Int Watchdog storm + dropped chunks\",\"ep\":" + String(snap[cStartIdx[1]].ep) + "}" +
+            "],\"groundTruth\":[";
   for (int i = 0; i < useN; i++) {
     if (i > 0) payload += ",";
-    payload += "{"ep":" + String(snap[i].ep) + ","t":" + String(snap[i].t, 1) + ","h":" + String(snap[i].h, 1) + "}";
+    payload += "{\"ep\":" + String(snap[i].ep) + ",\"t\":" + String(snap[i].t, 1) + ",\"h\":" + String(snap[i].h, 1) + "}";
   }
-  payload += "],"chunks":[";
+  payload += "],\"chunks\":[";
   for (int k = 0; k < 3; k++) {
     if (k > 0) payload += ",";
-    payload += "{"bootId":"chaos_b" + String(k + 1) + "","bootSeq":" + String(bootSeqs[k]) +
-               ","cosmetic":true,"trueStartEp":" + String(snap[cStartIdx[k]].ep) +
-               ","trueEndEp":" + String(snap[cEndIdx[k]].ep) +
-               ","predStartEp":" + String(predStartEp[k]) +
-               ","predEndEp":" + String(predEndEp[k]) +
-               ","errSec":" + String(errSecArr[k]) +
-               ","points":[";
+    payload += "{\"bootId\":\"chaos_b" + String(k + 1) + "\",\"bootSeq\":" + String(bootSeqs[k]) +
+               ",\"cosmetic\":true,\"trueStartEp\":" + String(snap[cStartIdx[k]].ep) +
+               ",\"trueEndEp\":" + String(snap[cEndIdx[k]].ep) +
+               ",\"predStartEp\":" + String(predStartEp[k]) +
+               ",\"predEndEp\":" + String(predEndEp[k]) +
+               ",\"errSec\":" + String(errSecArr[k]) +
+               ",\"points\":[";
     for (int i = cStartIdx[k]; i <= cEndIdx[k]; i++) {
       if (i > cStartIdx[k]) payload += ",";
       uint32_t rSec = (uint32_t)firstRelOff[k] + (snap[i].ep - snap[cStartIdx[k]].ep);
-      payload += "{"relSec":" + String(rSec) + ","t":" + String(snap[i].t, 1) + ","h":" + String(snap[i].h, 1) + "}";
+      payload += "{\"relSec\":" + String(rSec) + ",\"t\":" + String(snap[i].t, 1) + ",\"h\":" + String(snap[i].h, 1) + "}";
     }
     payload += "]}";
   }
