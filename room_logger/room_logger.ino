@@ -1779,8 +1779,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.20.0"
-#define FW_BUILD   23
+#define FW_VERSION "3.21.0"
+#define FW_BUILD   24
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -2680,6 +2680,8 @@ const char* HW_EVENTS_FILE   = "/hw_events.txt";
 const char* UNINDEXED_FILE   = "/unindexed.txt";
 const char* LAST_EPOCH_FILE  = "/last_epoch.txt";
 const char* BOOT_SEQ_FILE    = "/boot_seq.txt";
+const char* LOSS_LEDGER_FILE = "/loss_ledger.txt";
+bool lossLedgerDirty         = false;
 const int   MAX_HW_EVENTS    = 100;
 String currentBootId         = "";
 String prevBootId            = "";
@@ -2730,6 +2732,7 @@ static void initBootIdAndLastEpoch() {
     }
     if (LittleFS.exists(UNINDEXED_FILE)) unindexedDirty = true;
     if (LittleFS.exists(HW_EVENTS_FILE)) hwEventsDirty = true;
+    if (LittleFS.exists(LOSS_LEDGER_FILE)) lossLedgerDirty = true;
     if (fsMutex != NULL) xSemaphoreGive(fsMutex);
   }
 }
@@ -2755,6 +2758,116 @@ static String sanitizeCsvField(String s) {
   return s;
 }
 
+void recordDataLossLedgerEvent(const char* category, unsigned long startEp, unsigned long endEp, bool espRecording, int ptsAffected, const String& cause) {
+  if (!fsReady) return;
+  unsigned long dur = (endEp > startEp) ? (endEp - startEp) : 0;
+  String line = String(category) + "|" + String(startEp) + "|" + String(endEp) + "|" + String(dur) + "|" +
+                String(espRecording ? 1 : 0) + "|" + String(ptsAffected) + "|" + currentBootId + "|" +
+                String(currentBootSeq) + "|" + sanitizeCsvField(cause);
+  if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+    File wf = LittleFS.open(LOSS_LEDGER_FILE, "a");
+    if (wf) {
+      if (wf.size() < 16384) {
+        wf.println(line);
+        lossLedgerDirty = true;
+      }
+      wf.close();
+    }
+    if (fsMutex != NULL) xSemaphoreGive(fsMutex);
+  }
+}
+
+bool syncLossLedgerToFirebase() {
+  if (!lossLedgerDirty || !fsReady || WiFi.status() != WL_CONNECTED) return false;
+  ScopedCpuBoost cpuBoost;
+  String fbHost, fbAuth;
+  if (xSemaphoreTake(settingsMutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+  fbHost = currentFirebaseHost;
+  fbAuth = currentFirebaseAuth;
+  xSemaphoreGive(settingsMutex);
+  if (fbHost.length() == 0) return false;
+
+  String json = "{";
+  int n = 0;
+  time_t nowSec = time(nullptr);
+  unsigned long fallbackEp = ((unsigned long)nowSec >= MIN_VALID_EPOCH) ? (unsigned long)nowSec : 0;
+
+  if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+    if (LittleFS.exists(LOSS_LEDGER_FILE)) {
+      File rf = LittleFS.open(LOSS_LEDGER_FILE, "r");
+      if (rf) {
+        while (rf.available() && n < 40) {
+          String l = rf.readStringUntil('\n');
+          l.trim();
+          if (l.length() < 10) continue;
+          int idx[8];
+          int pos = 0;
+          bool ok = true;
+          for (int k = 0; k < 8; k++) {
+            idx[k] = l.indexOf('|', pos);
+            if (idx[k] < 0) { ok = false; break; }
+            pos = idx[k] + 1;
+          }
+          if (!ok) continue;
+          String cat   = l.substring(0, idx[0]);
+          unsigned long sEp = strtoul(l.substring(idx[0] + 1, idx[1]).c_str(), nullptr, 10);
+          unsigned long eEp = strtoul(l.substring(idx[1] + 1, idx[2]).c_str(), nullptr, 10);
+          unsigned long dur = strtoul(l.substring(idx[2] + 1, idx[3]).c_str(), nullptr, 10);
+          int recFlag  = l.substring(idx[3] + 1, idx[4]).toInt();
+          int ptsN     = l.substring(idx[4] + 1, idx[5]).toInt();
+          String bid   = l.substring(idx[5] + 1, idx[6]);
+          unsigned long bseq = strtoul(l.substring(idx[6] + 1, idx[7]).c_str(), nullptr, 10);
+          String cause = l.substring(idx[7] + 1);
+          if (sEp < MIN_VALID_EPOCH && fallbackEp >= MIN_VALID_EPOCH) sEp = fallbackEp;
+          if (eEp < MIN_VALID_EPOCH && fallbackEp >= MIN_VALID_EPOCH) eEp = fallbackEp;
+          String key = "dl_" + cat + "_" + String(sEp) + "_" + bid + "_" + String(n);
+          if (n > 0) json += ",";
+          json += "\"" + key + "\":{\"category\":\"" + cat + "\",\"startEpoch\":" + String(sEp) +
+                  ",\"endEpoch\":" + String(eEp) + ",\"durationSec\":" + String(dur) +
+                  ",\"espRecording\":" + String(recFlag ? "true" : "false") +
+                  ",\"pointsAffected\":" + String(ptsN) + ",\"bootId\":\"" + bid +
+                  "\",\"bootSeq\":" + String(bseq) + ",\"cause\":\"" + cause +
+                  "\",\"source\":\"esp32\"}";
+          n++;
+        }
+        rf.close();
+      }
+    }
+    if (fsMutex != NULL) xSemaphoreGive(fsMutex);
+  }
+  json += "}";
+  if (n == 0) { lossLedgerDirty = false; return true; }
+
+  String url = "https://" + fbHost + "/dataLossLedger.json";
+  if (fbAuth.length() > 0) url += "?auth=" + fbAuth;
+  if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(8000)) != pdTRUE) return false;
+  fbSseClose();
+  int code = -1;
+  {
+    WiFiClientSecure client;
+    configureSecureClient(client);
+    client.setTimeout(10);
+    HTTPClient http;
+    http.setConnectTimeout(8000);
+    http.setTimeout(10000);
+    if (http.begin(client, url)) {
+      http.addHeader("Content-Type", "application/json");
+      code = http.PATCH(json);
+      http.end();
+    }
+  }
+  if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
+  if (code == 200) {
+    if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+      LittleFS.remove(LOSS_LEDGER_FILE);
+      lossLedgerDirty = false;
+      if (fsMutex != NULL) xSemaphoreGive(fsMutex);
+    }
+    return true;
+  }
+  return false;
+}
+
 void logHwEvent(const char* device, const char* state, const String& cause, unsigned long downtimeSec) {
   time_t nowSec = time(nullptr);
   unsigned long ep = ((unsigned long)nowSec >= MIN_VALID_EPOCH) ? (unsigned long)nowSec : 0;
@@ -2762,6 +2875,13 @@ void logHwEvent(const char* device, const char* state, const String& cause, unsi
   String line = currentBootId + "|" + String(ep) + "|" + String(up) + "|" + String(device) + "|" +
                 String(state) + "|" + String(downtimeSec) + "|" + sanitizeCsvField(cause);
   Serial.println("[HwEvent] " + line);
+  if (strcmp(device, "dht22") == 0 && strcmp(state, "up") == 0 && downtimeSec > 0) {
+    recordDataLossLedgerEvent("dht_failure", (ep > downtimeSec ? ep - downtimeSec : ep), ep, false, (int)(downtimeSec / 60), cause);
+  } else if (strcmp(device, "rtc") == 0 && strcmp(state, "up") == 0 && downtimeSec > 0) {
+    recordDataLossLedgerEvent("rtc_failure", (ep > downtimeSec ? ep - downtimeSec : ep), ep, true, (int)(downtimeSec / 60), cause);
+  } else if (strcmp(device, "boot") == 0 && cause.indexOf("Brownout") >= 0) {
+    recordDataLossLedgerEvent("low_power", ep, ep, false, 0, cause);
+  }
   if (!fsReady) return;
   if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
     // Keep ring capped at MAX_HW_EVENTS lines
@@ -3029,6 +3149,7 @@ bool uploadUnindexedSessionsToFirebase(unsigned long nowEpoch) {
     if (code != 200) break;
     anyUploaded = true;
     Serial.println("[Unindexed] Uploaded " + String(ptsCount) + " pts to /unindexed/" + nodeKey + ".json");
+    recordDataLossLedgerEvent("rtc_failure", sessLastKnown > 0 ? sessLastKnown : nowEpoch, nowEpoch, true, ptsCount, "RTC unset — ESP32 recorded " + String(ptsCount) + " offline pts (" + sessBootId + ")");
 
     if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1500)) == pdTRUE) {
       if (splitPos < 0) {
@@ -4368,6 +4489,7 @@ bool handleReadingCycle() {
   persistLastKnownEpoch(epoch);
   if (WiFi.status() == WL_CONNECTED) {
     if (hwEventsDirty) syncHwEventsToFirebase();
+      if (lossLedgerDirty) syncLossLedgerToFirebase();
     if (unindexedDirty) uploadUnindexedSessionsToFirebase(epoch);
   }
   if (!uploaded) {
@@ -5039,6 +5161,7 @@ bool performOtaFromUrl(const String& url, String& errOut, bool streamToHttp) {
     unsigned long ep = ((unsigned long)nowSec >= MIN_VALID_EPOCH) ? (unsigned long)nowSec : 0;
     ScopedCpuBoost otaCpuBoost;
     if (hwEventsDirty) syncHwEventsToFirebase();
+      if (lossLedgerDirty) syncLossLedgerToFirebase();
     if (ep > 0) {
       if (unindexedDirty) uploadUnindexedSessionsToFirebase(ep);
       if (isfinite(lastTemp) && isfinite(lastHum)) publishAnalyticsToFirebase(lastTemp, lastHum, ep);
@@ -5900,6 +6023,7 @@ void sensorUploadTask(void* param) {
       if (uploadsAllowedNow() && WiFi.status() == WL_CONNECTED) {
         drainQueue(DRAIN_BATCH_SIZE);
         if (hwEventsDirty) syncHwEventsToFirebase();
+      if (lossLedgerDirty) syncLossLedgerToFirebase();
         if (unindexedDirty) {
           time_t epNow = time(nullptr);
           if ((unsigned long)epNow >= MIN_VALID_EPOCH) uploadUnindexedSessionsToFirebase((unsigned long)epNow);
