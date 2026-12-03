@@ -138,6 +138,8 @@ bool syncHwEventsToFirebase();
 void recordUnindexedSample(unsigned long relSec, float temp, float hum);
 bool uploadUnindexedSessionsToFirebase(unsigned long nowEpoch);
 bool runEspUnindexedMatch(unsigned long nowEpoch);
+bool runEspChaosTest(unsigned long nowEpoch, bool isAuto);
+void recordChaosRingSample(unsigned long ep, float temp, float hum);
 void loadHourly48hFromDisk();
 void recordHourly48hSample(unsigned long epoch, float temp, float hum);
 void recordDailyAnalyticsSample(unsigned long epoch, float temp, float hum);
@@ -1779,8 +1781,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.21.0"
-#define FW_BUILD   24
+#define FW_VERSION "3.22.0"
+#define FW_BUILD   25
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -3245,6 +3247,191 @@ bool runEspUnindexedMatch(unsigned long nowEpoch) {
   return code == 200;
 }
 
+// ---------- Chaos Lab: Low-Priority Cosmetic Fault Injection & Accuracy Benchmark (v3.22.0) ----------
+// Strictly isolated under /chaosLab/ in Firebase; NEVER touches real /readings, /hwEvents, or /unindexed.
+struct ChaosSample {
+  uint32_t ep;
+  float t;
+  float h;
+};
+const int CHAOS_RING_MAX = 180;
+ChaosSample chaosRing[CHAOS_RING_MAX];
+int chaosRingCount = 0;
+int chaosRingHead  = 0;
+volatile bool chaosAutoEnabled = false;
+unsigned long lastChaosRunMs   = 0;
+unsigned long rtcHealthySinceMs = 0;
+const unsigned long CHAOS_AUTO_INTERVAL_MS = 6UL * 3600UL * 1000UL; // 6 hours max cadence
+
+void recordChaosRingSample(unsigned long ep, float temp, float hum) {
+  if (ep < MIN_VALID_EPOCH || isnan(temp) || isnan(hum)) return;
+  if (rtcTimeValid && rtcHealthySinceMs == 0) rtcHealthySinceMs = millis();
+  chaosRing[chaosRingHead] = { (uint32_t)ep, temp, hum };
+  chaosRingHead = (chaosRingHead + 1) % CHAOS_RING_MAX;
+  if (chaosRingCount < CHAOS_RING_MAX) chaosRingCount++;
+}
+
+bool isChaosAutoEligible() {
+  if (!chaosAutoEnabled || otaInProgress || WiFi.status() != WL_CONNECTED) return false;
+  if (powerMode == POWER_HIGH) return false;
+  if (hwEventsDirty || lossLedgerDirty || unindexedDirty) return false;
+  if (ESP.getFreeHeap() < 65000) return false;
+  if (chaosRingCount < 45) return false;
+  bool timeTrusted = ntpSyncedThisBoot || (rtcTimeValid && rtcHealthySinceMs > 0 && (millis() - rtcHealthySinceMs) >= 3600000UL);
+  if (!timeTrusted) return false;
+  if (lastChaosRunMs > 0 && (millis() - lastChaosRunMs) < CHAOS_AUTO_INTERVAL_MS) return false;
+  return true;
+}
+
+bool runEspChaosTest(unsigned long nowEpoch, bool isAuto) {
+  if (WiFi.status() != WL_CONNECTED || otaInProgress || nowEpoch < MIN_VALID_EPOCH) return false;
+  if (ESP.getFreeHeap() < 55000) return false;
+  int totalN = chaosRingCount;
+  if (totalN < 24) return false; // Need at least 24 real indexed readings
+
+  // Snapshot chronological window (up to 100 samples) without touching real /readings
+  int useN = (totalN > 100) ? 100 : totalN;
+  ChaosSample snap[100];
+  int startIdx = (chaosRingHead - useN + CHAOS_RING_MAX) % CHAOS_RING_MAX;
+  for (int i = 0; i < useN; i++) {
+    snap[i] = chaosRing[(startIdx + i) % CHAOS_RING_MAX];
+  }
+
+  // Keep leading (0..4) and trailing (useN-5..useN-1) real anchors; break the middle harshly!
+  int anchorL = 5;
+  int anchorR = useN - 5;
+  int midLen  = anchorR - anchorL;
+  if (midLen < 14) return false;
+
+  // Partition middle into 3 cosmetic un-indexed chunks separated by 4 harsh dropped-data holes
+  int hole1 = max(1, midLen / 12);
+  int hole2 = max(2, midLen / 10);
+  int hole3 = max(2, midLen / 10);
+  int hole4 = max(1, midLen / 12);
+  int remain = midLen - (hole1 + hole2 + hole3 + hole4);
+  if (remain < 6) return false;
+  int cLen[3];
+  cLen[0] = max(2, remain / 3);
+  cLen[1] = max(2, remain / 3);
+  cLen[2] = max(2, remain - cLen[0] - cLen[1]);
+
+  int cStartIdx[3], cEndIdx[3];
+  cStartIdx[0] = anchorL + hole1;
+  cEndIdx[0]   = cStartIdx[0] + cLen[0] - 1;
+  cStartIdx[1] = cEndIdx[0] + 1 + hole2;
+  cEndIdx[1]   = cStartIdx[1] + cLen[1] - 1;
+  cStartIdx[2] = cEndIdx[1] + 1 + hole3;
+  cEndIdx[2]   = min(anchorR - 1, cStartIdx[2] + cLen[2] - 1);
+
+  // Synthetic bootSeq steps proportional to true hole sizes (simulating realistic brownout/watchdog crash storms)
+  int bootSeqs[3] = { 10, 10 + max(2, hole2 * 2), 10 + max(2, hole2 * 2) + max(2, hole3 * 2) };
+  int endSeq      = bootSeqs[2] + max(2, hole4 * 2);
+  int firstRelOff[3] = { 145, 13, 12 }; // Chunk 0 simulates 145s DHT22 bus recovery delay!
+
+  // ESP32 Proportional bootSeq Chain Prediction on the shaved cosmetic chunks
+  uint32_t gBeforeEp = snap[anchorL - 1].ep;
+  uint32_t gAfterEp  = snap[anchorR].ep;
+  uint32_t availSec  = (gAfterEp > gBeforeEp) ? (gAfterEp - gBeforeEp) : 1;
+  uint32_t recSum = 0;
+  uint32_t lastRelArr[3];
+  for (int k = 0; k < 3; k++) {
+    uint32_t span = (snap[cEndIdx[k]].ep > snap[cStartIdx[k]].ep) ? (snap[cEndIdx[k]].ep - snap[cStartIdx[k]].ep) : 0;
+    lastRelArr[k] = (uint32_t)firstRelOff[k] + span;
+    recSum += lastRelArr[k];
+  }
+  long slackSec = (long)availSec - (long)recSum;
+  if (slackSec < 0) slackSec = 0;
+  int stepDeltas[3] = { 2, bootSeqs[1] - bootSeqs[0], bootSeqs[2] - bootSeqs[1] };
+  int totalSteps = stepDeltas[0] + stepDeltas[1] + stepDeltas[2] + (endSeq - bootSeqs[2]);
+  float secPerStep = (float)slackSec / (float)max(1, totalSteps);
+
+  uint32_t predStartEp[3], predEndEp[3];
+  long errSecArr[3];
+  float currEp = (float)gBeforeEp;
+  long sumAbsErr = 0;
+  for (int k = 0; k < 3; k++) {
+    float bootEp = currEp + (float)stepDeltas[k] * secPerStep;
+    predStartEp[k] = (uint32_t)(bootEp + firstRelOff[k] + 0.5f);
+    predEndEp[k]   = (uint32_t)(bootEp + lastRelArr[k] + 0.5f);
+    currEp = bootEp + (float)lastRelArr[k];
+    long diff = (long)predStartEp[k] - (long)snap[cStartIdx[k]].ep;
+    errSecArr[k] = (diff < 0) ? -diff : diff;
+    sumAbsErr += errSecArr[k];
+  }
+  float meanErrSec = (float)sumAbsErr / 3.0f;
+  float actualAccPct = 100.0f - (meanErrSec / 18.0f);
+  if (actualAccPct < 0.0f) actualAccPct = 0.0f;
+  if (actualAccPct > 100.0f) actualAccPct = 100.0f;
+
+  // Build compact JSON payload for /chaosLab/runs/<runId>.json
+  String runId = "chaos_" + String(nowEpoch);
+  String payload;
+  payload.reserve(6500);
+  payload = "{"id":"" + runId + "","cosmetic":true,"synthetic":true,"source":"" + String(isAuto ? "esp32_auto" : "esp32_manual") +
+            "","createdAt":" + String(nowEpoch) + ","gBeforeEp":" + String(gBeforeEp) + ","gAfterEp":" + String(gAfterEp) +
+            ","meanErrSec":" + String(meanErrSec, 1) + ","actualAccuracyPct":" + String(actualAccPct, 1) +
+            ","droppedPoints":" + String(hole1 + hole2 + hole3 + hole4) +
+            ","cosmeticFaults":[" +
+              "{"cosmetic":true,"device":"rtc","cause":"COSMETIC TEST: Simulated RTC failure (epoch=0) & No NTP","ep":" + String(gBeforeEp + 10) + "}," +
+              "{"cosmetic":true,"device":"dht22","cause":"COSMETIC TEST: Simulated DHT22 NaN/timeout (145s bus recovery)","ep":" + String(snap[cStartIdx[0]].ep) + "}," +
+              "{"cosmetic":true,"device":"boot","cause":"COSMETIC TEST: Simulated Brownout + Int Watchdog storm + dropped chunks","ep":" + String(snap[cStartIdx[1]].ep) + "}" +
+            "],"groundTruth":[";
+  for (int i = 0; i < useN; i++) {
+    if (i > 0) payload += ",";
+    payload += "{"ep":" + String(snap[i].ep) + ","t":" + String(snap[i].t, 1) + ","h":" + String(snap[i].h, 1) + "}";
+  }
+  payload += "],"chunks":[";
+  for (int k = 0; k < 3; k++) {
+    if (k > 0) payload += ",";
+    payload += "{"bootId":"chaos_b" + String(k + 1) + "","bootSeq":" + String(bootSeqs[k]) +
+               ","cosmetic":true,"trueStartEp":" + String(snap[cStartIdx[k]].ep) +
+               ","trueEndEp":" + String(snap[cEndIdx[k]].ep) +
+               ","predStartEp":" + String(predStartEp[k]) +
+               ","predEndEp":" + String(predEndEp[k]) +
+               ","errSec":" + String(errSecArr[k]) +
+               ","points":[";
+    for (int i = cStartIdx[k]; i <= cEndIdx[k]; i++) {
+      if (i > cStartIdx[k]) payload += ",";
+      uint32_t rSec = (uint32_t)firstRelOff[k] + (snap[i].ep - snap[cStartIdx[k]].ep);
+      payload += "{"relSec":" + String(rSec) + ","t":" + String(snap[i].t, 1) + ","h":" + String(snap[i].h, 1) + "}";
+    }
+    payload += "]}";
+  }
+  payload += "]}";
+
+  String fbHost, fbAuth;
+  if (xSemaphoreTake(settingsMutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+  fbHost = currentFirebaseHost;
+  fbAuth = currentFirebaseAuth;
+  xSemaphoreGive(settingsMutex);
+  if (fbHost.length() == 0) return false;
+
+  String url = "https://" + fbHost + "/chaosLab/runs/" + runId + ".json";
+  if (fbAuth.length() > 0) url += "?auth=" + fbAuth;
+  if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(10000)) != pdTRUE) return false;
+  fbSseClose();
+  int code = -1;
+  {
+    WiFiClientSecure client;
+    configureSecureClient(client);
+    client.setTimeout(12);
+    HTTPClient http;
+    http.setConnectTimeout(8000);
+    http.setTimeout(12000);
+    if (http.begin(client, url)) {
+      http.addHeader("Content-Type", "application/json");
+      code = http.PUT(payload);
+      http.end();
+    }
+  }
+  if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
+  if (code == 200) {
+    lastChaosRunMs = millis();
+    Serial.println("[ChaosLab] Completed cosmetic stress run " + runId + " (acc=" + String(actualAccPct, 1) + "%, meanErr=" + String(meanErrSec, 1) + "s)");
+  }
+  return code == 200;
+}
+
 
 bool publishStatusToFirebase() {
   ScopedCpuBoost cpuBoost;
@@ -3293,7 +3480,9 @@ bool publishStatusToFirebase() {
             ",\"internetOk\":true" +
             ",\"lastSeen\":" + String(lastSeen) +
             ",\"powerMode\":\"" + String(powerModeName(powerMode)) +
-            "\",\"lastCmdId\":\"" + jsonEscape(lastProcessedCmdId) +
+            "\",\"chaosAuto\":" + (chaosAutoEnabled ? "true" : "false") +
+            ",\"chaosSamples\":" + String(chaosRingCount) +
+            ",\"lastCmdId\":\"" + jsonEscape(lastProcessedCmdId) +
             "\",\"lastCmdStage\":\"" + jsonEscape(lastCmdStage) +
             "\",\"lastCmdResult\":\"" + jsonEscape(lastCmdResult) +
             "\",\"ota\":{\"state\":\"" + jsonEscape(cloudOtaState) +
@@ -3377,7 +3566,9 @@ bool publishStatusUsingClient(WiFiClientSecure& client, HTTPClient& http, const 
             ",\"internetOk\":true" +
             ",\"lastSeen\":" + String(lastSeen) +
             ",\"powerMode\":\"" + String(powerModeName(powerMode)) +
-            "\",\"lastCmdId\":\"" + jsonEscape(lastProcessedCmdId) +
+            "\",\"chaosAuto\":" + (chaosAutoEnabled ? "true" : "false") +
+            ",\"chaosSamples\":" + String(chaosRingCount) +
+            ",\"lastCmdId\":\"" + jsonEscape(lastProcessedCmdId) +
             "\",\"lastCmdStage\":\"" + jsonEscape(lastCmdStage) +
             "\",\"lastCmdResult\":\"" + jsonEscape(lastCmdResult) +
             "\",\"ota\":{\"state\":\"" + jsonEscape(cloudOtaState) +
@@ -3535,7 +3726,7 @@ void executeFirebaseCommand(const String& body, const String& fbHost, const Stri
   Serial.println("[CloudCmd] Executing action=" + action + " id=" + lastProcessedCmdId);
 
   // Fast local commands share ONE keep-alive TLS socket for DELETE /cmd.json + PUT /status.json!
-  bool isSlowCmd = (action == "otaUrl" || action == "refreshRollup" || action == "recomputeAnalytics" || action == "matchUnindexed" || action == "formatFs" || action == "setFirebaseConfig");
+  bool isSlowCmd = (action == "otaUrl" || action == "refreshRollup" || action == "recomputeAnalytics" || action == "matchUnindexed" || action == "runChaosTest" || action == "formatFs" || action == "setFirebaseConfig");
   int delCode = -1;
   bool fastKeepAliveActive = false;
   WiFiClientSecure fastClient;
@@ -3874,6 +4065,26 @@ void executeFirebaseCommand(const String& body, const String& fbHost, const Stri
     bool ok = runEspUnindexedMatch(ep > 0 ? ep : lastKnownGoodEpoch);
     lastCmdStage = ok ? "completed" : "error";
     lastCmdResult = ok ? "ESP32 synced unindexed sessions & 24h diurnal baseline" : "ESP32 failed to sync unindexed baseline";
+    finishAck();
+  } else if (action == "runChaosTest") {
+    time_t nowSec = time(nullptr);
+    unsigned long ep = ((unsigned long)nowSec >= MIN_VALID_EPOCH) ? (unsigned long)nowSec : 0;
+    if (fastKeepAliveActive) {
+      fastClient.stop();
+      fastKeepAliveActive = false;
+      if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
+    }
+    bool ok = runEspChaosTest(ep > 0 ? ep : lastKnownGoodEpoch, false);
+    lastCmdStage = ok ? "completed" : "error";
+    lastCmdResult = ok ? "Chaos Lab cosmetic test completed & uploaded to /chaosLab" : "Chaos test needs >=24 indexed samples & valid clock";
+    finishAck();
+  } else if (action == "setChaosAuto") {
+    String enStr = jsonExtractField(body, "enabled");
+    bool en = (enStr == "1" || enStr == "true");
+    chaosAutoEnabled = en;
+    syncCodePrefs.putBool("chaos_auto", chaosAutoEnabled);
+    lastCmdStage = "completed";
+    lastCmdResult = en ? "Auto Chaos Lab enabled (6h idle cadence)" : "Auto Chaos Lab disabled";
     finishAck();
   } else if (action == "refreshStatus") {
     lastCmdStage = "completed";
@@ -4486,6 +4697,7 @@ bool handleReadingCycle() {
 
   recordDailyAnalyticsSample(epoch, temp, hum);
   recordHourly48hSample(epoch, temp, hum);
+  recordChaosRingSample(epoch, temp, hum);
   persistLastKnownEpoch(epoch);
   if (WiFi.status() == WL_CONNECTED) {
     if (hwEventsDirty) syncHwEventsToFirebase();
@@ -5075,6 +5287,7 @@ void loadOpenNetworkSetting() {
   // always calls first -- reused here rather than opening a second
   // Preferences handle on the same namespace.
   allowOpenNetworkFallback = syncCodePrefs.getBool("open_fallback", true);
+  chaosAutoEnabled = syncCodePrefs.getBool("chaos_auto", false);
   Serial.println(String("Open-network fallback: ") + (allowOpenNetworkFallback ? "ON" : "OFF") +
                  (syncCodePrefs.isKey("open_fallback") ? " (saved setting)." : " (default)."));
 }
@@ -6027,6 +6240,9 @@ void sensorUploadTask(void* param) {
         if (unindexedDirty) {
           time_t epNow = time(nullptr);
           if ((unsigned long)epNow >= MIN_VALID_EPOCH) uploadUnindexedSessionsToFirebase((unsigned long)epNow);
+        } else if (isChaosAutoEligible()) {
+          time_t epNow = time(nullptr);
+          if ((unsigned long)epNow >= MIN_VALID_EPOCH) runEspChaosTest((unsigned long)epNow, true);
         }
       }
     }
