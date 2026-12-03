@@ -47,15 +47,28 @@ jobs:
             /home/runner/.arduino15
             /home/runner/Arduino/libraries
           key: esp32-core-${{ env.ESP32_CORE_VERSION }}-dht-${{ env.DHT_LIB_VERSION }}-sensor-${{ env.ADAFRUIT_SENSOR_VERSION }}
+          restore-keys: |
+            esp32-core-${{ env.ESP32_CORE_VERSION }}-
+            esp32-core-
 
       - name: Install pinned ESP32 core & DHT libraries (skipped on cache hit)
         if: steps.arduino-cache.outputs.cache-hit != 'true'
         run: |
+          retry() {
+            local n=1
+            until "$@"; do
+              if [ $n -ge 3 ]; then return 1; fi
+              echo "Attempt $n failed; retrying in $((n * 10))s..."
+              sleep $((n * 10))
+              n=$((n + 1))
+            done
+          }
           arduino-cli config init --overwrite --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-          arduino-cli core update-index
-          arduino-cli core install "esp32:esp32@${ESP32_CORE_VERSION}"
-          arduino-cli lib install "DHT sensor library@${DHT_LIB_VERSION}"
-          arduino-cli lib install "Adafruit Unified Sensor@${ADAFRUIT_SENSOR_VERSION}"
+          arduino-cli config set network.connection_timeout 600s
+          retry arduino-cli core update-index
+          retry arduino-cli core install "esp32:esp32@${ESP32_CORE_VERSION}"
+          retry arduino-cli lib install "DHT sensor library@${DHT_LIB_VERSION}"
+          retry arduino-cli lib install "Adafruit Unified Sensor@${ADAFRUIT_SENSOR_VERSION}"
 
       - name: Inject secrets.h from GitHub Secret
         env:
