@@ -1,4 +1,4 @@
-// Room Logger — Hardware Faults Timeline & Un-Indexed Data Time-Placement Engine (v3.18.0)
+// Room Logger — Hardware Faults Timeline & Un-Indexed Data Time-Placement Engine (v3.23.0)
 // Runs multi-signal mathematical placement (boundary continuity + slope matching +
 // 24h empirical diurnal T/H/slope cross-correlation), supports ESP32 offload & Gemini AI second opinion.
 
@@ -312,13 +312,22 @@ window.hwEventsList = [];
       const fitScore = Math.min(1, spanSec / gapDur);
 
       const total = 0.40 * boundaryScore + 0.22 * slopeScore + 0.28 * diurnalScore + 0.10 * fitScore;
+      const timeFitPct = Math.round(Math.max(20, Math.min(95, (0.50 * fitScore + 0.30 * diurnalScore + 0.20 * slopeScore) * 100)));
+      const contPct = Math.round(boundaryScore * 100);
+      const hwPct = 55;
+      const accPct = Math.round((0.40 * timeFitPct + 0.35 * contPct + 0.25 * hwPct) * 10) / 10;
       return {
         startEpoch: Math.round(t0),
         endEpoch: Math.round(tEnd),
         firstRel,
         rawScore: total,
         confidencePct: Math.round(Math.max(5, Math.min(99, total * 100))),
-        boundaryPct: Math.round(boundaryScore * 100),
+        accuracyPct: accPct,
+        timeFitPct,
+        continuityPct: contPct,
+        hwChainPct: hwPct,
+        methodLabel: 'Diurnal/Slope Solver',
+        boundaryPct: contPct,
         slopePct: Math.round(slopeScore * 100),
         diurnalPct: Math.round(diurnalScore * 100),
         gapStart: g.gStart,
@@ -376,12 +385,18 @@ window.hwEventsList = [];
     const top = [];
     if (session.exactBootEpoch && Number(session.exactBootEpoch) > 1600000000){
       const exactStart = Math.round(Number(session.exactBootEpoch) + firstRel);
+      const exactEnd = Math.round(Number(session.exactBootEpoch) + lastRel);
       top.push({
         startEpoch: exactStart,
-        endEpoch: Math.round(exactStart + spanSec),
+        endEpoch: exactEnd,
         firstRel,
         rawScore: 1.0,
         confidencePct: 100,
+        accuracyPct: 100.0,
+        timeFitPct: 100,
+        continuityPct: 100,
+        hwChainPct: 100,
+        methodLabel: 'Exact RTC/NTP Lock',
         boundaryPct: 100,
         slopePct: 100,
         diurnalPct: 100,
@@ -397,6 +412,213 @@ window.hwEventsList = [];
       }
     }
     return top;
+  }
+
+  // Exact-Anchor + Proportional bootSeq Chain + hwEvents Corroboration Solver (v3.23.0)
+  // Translates human/first-principles outage analysis into deterministic placement + real accuracyPct scoring.
+  function seamContinuityScore(tA, hA, tB, hB){
+    if (!Number.isFinite(tA) || !Number.isFinite(hA) || !Number.isFinite(tB) || !Number.isFinite(hB)) return null;
+    const dT = Math.abs(tB - tA);
+    const dH = Math.abs(hB - hA);
+    return Math.max(0, Math.min(100, 100 - (25 * dT + 4 * dH)));
+  }
+
+  function solveAnchoredBootSeqChain(sessionsOrdered, validReadings, hwEvents){
+    if (!sessionsOrdered || !sessionsOrdered.length) return null;
+    const indexed = (validReadings || []).map(r => ({
+      ep: Math.round(r.epochMs / 1000),
+      t: r.temp !== undefined ? r.temp : r.t,
+      h: r.hum !== undefined ? r.hum : r.h
+    })).filter(r => r.ep > 1600000000 && Number.isFinite(r.t) && Number.isFinite(r.h))
+      .sort((a, b) => a.ep - b.ep);
+
+    const ordered = sessionsOrdered.slice().sort((a, b) => Number(a.bootSeq || 0) - Number(b.bootSeq || 0));
+    const upperEnd = Math.max(...ordered.map(s => Number(s.uploadEpoch || 0))) || Math.floor(Date.now() / 1000);
+    const validLower = ordered.map(s => Number(s.lastKnownEpoch || 0)).filter(x => x > 1600000000);
+    const lowerStart = validLower.length ? Math.min(...validLower) : (upperEnd - 7 * 86400);
+
+    // Find the main indexed gap covering [lowerStart, upperEnd]
+    const inWin = indexed.filter(r => r.ep >= lowerStart - 3600 && r.ep <= upperEnd + 3600);
+    let gStart = lowerStart, gEnd = upperEnd, gBefore = null, gAfter = null;
+    if (inWin.length){
+      let bestDur = -1;
+      const tryGap = (s, e, b, a) => {
+        if (e - s > bestDur){ bestDur = e - s; gStart = s; gEnd = e; gBefore = b; gAfter = a; }
+      };
+      if (inWin[0].ep - lowerStart > 60) tryGap(lowerStart, inWin[0].ep, null, inWin[0]);
+      for (let i = 0; i < inWin.length - 1; i++) tryGap(inWin[i].ep, inWin[i + 1].ep, inWin[i], inWin[i + 1]);
+      const tail = inWin[inWin.length - 1];
+      if (upperEnd - tail.ep > 60) tryGap(tail.ep, upperEnd, tail, null);
+    }
+
+    // Build hwEvents lookup by bootId for hardware-chain corroboration
+    const hwByBoot = {};
+    for (const ev of (hwEvents || [])){
+      if (ev && ev.bootId){
+        if (!hwByBoot[ev.bootId]) hwByBoot[ev.bootId] = [];
+        hwByBoot[ev.bootId].push(ev);
+      }
+    }
+
+    const items = ordered.map(sess => {
+      const pts = (sess.points || []).slice().sort((a, b) => a.relSec - b.relSec);
+      const firstRel = pts[0].relSec;
+      const lastRel = pts[pts.length - 1].relSec;
+      const exactBoot = (sess.exactBootEpoch && Number(sess.exactBootEpoch) > 1600000000) ? Number(sess.exactBootEpoch) : 0;
+      return {
+        sess,
+        pts,
+        firstRel,
+        lastRel,
+        exactBoot,
+        bootSeq: Number(sess.bootSeq || 0),
+        firstPt: pts[0],
+        lastPt: pts[pts.length - 1],
+        bootEpoch: exactBoot,
+        startEpoch: exactBoot ? Math.round(exactBoot + firstRel) : 0,
+        endEpoch: exactBoot ? Math.round(exactBoot + lastRel) : 0,
+        segAvailSec: 0,
+        segSlackSec: 0,
+        segTotalSteps: 1,
+        minDistSteps: 0
+      };
+    });
+
+    // Partition unanchored items into contiguous segments bounded by left/right anchors
+    let idx = 0;
+    while (idx < items.length){
+      if (items[idx].exactBoot > 0){ idx++; continue; }
+      const segStart = idx;
+      while (idx < items.length && items[idx].exactBoot === 0) idx++;
+      const segEnd = idx; // exclusive
+      const seg = items.slice(segStart, segEnd);
+
+      const leftAnchor = segStart > 0 ? items[segStart - 1] : null;
+      const rightAnchor = segEnd < items.length ? items[segEnd] : null;
+
+      const leftEp = leftAnchor ? leftAnchor.endEpoch : gStart;
+      const rightEp = rightAnchor ? rightAnchor.exactBoot : gEnd;
+      const availSec = rightEp - leftEp;
+      const recordedUptimeSum = seg.reduce((acc, it) => acc + Math.max(1, it.lastRel), 0);
+      const slackSec = availSec - recordedUptimeSum;
+      if (availSec <= 0 || slackSec < -60) return null; // Doesn't fit cleanly; let DP handle edge case
+
+      const clampedSlack = Math.max(0, slackSec);
+      const hasSeqs = seg.every(it => it.bootSeq > 0);
+      let stepDeltas = [];
+      let trailingSteps = 1;
+      if (hasSeqs){
+        const leftSeq = leftAnchor && leftAnchor.bootSeq > 0 ? leftAnchor.bootSeq : (seg[0].bootSeq - 1);
+        for (let k = 0; k < seg.length; k++){
+          const prevSeq = k === 0 ? leftSeq : seg[k - 1].bootSeq;
+          stepDeltas.push(Math.max(1, seg[k].bootSeq - prevSeq));
+        }
+        trailingSteps = (rightAnchor && rightAnchor.bootSeq > 0)
+          ? Math.max(1, rightAnchor.bootSeq - seg[seg.length - 1].bootSeq)
+          : 1;
+      } else {
+        stepDeltas = seg.map(() => 1);
+        trailingSteps = 1;
+      }
+      const totalSteps = stepDeltas.reduce((a, b) => a + b, 0) + trailingSteps;
+      const secPerStep = clampedSlack / Math.max(1, totalSteps);
+
+      let currEp = leftEp;
+      let cumSteps = 0;
+      for (let k = 0; k < seg.length; k++){
+        cumSteps += stepDeltas[k];
+        const bootEp = currEp + stepDeltas[k] * secPerStep;
+        seg[k].bootEpoch = bootEp;
+        seg[k].startEpoch = Math.round(bootEp + seg[k].firstRel);
+        seg[k].endEpoch = Math.round(bootEp + seg[k].lastRel);
+        seg[k].segAvailSec = availSec;
+        seg[k].segSlackSec = clampedSlack;
+        seg[k].segTotalSteps = totalSteps;
+        seg[k].minDistSteps = Math.min(cumSteps, totalSteps - cumSteps);
+        currEp = bootEp + seg[k].lastRel;
+      }
+    }
+
+    // Score every placed session using real Time-Window Fit (40%) + Boundary Continuity (35%) + HW-Chain Proof (25%)
+    const out = {};
+    for (let i = 0; i < items.length; i++){
+      const it = items[i];
+      if (it.exactBoot > 0){
+        out[it.sess.bootId] = {
+          startEpoch: it.startEpoch,
+          endEpoch: it.endEpoch,
+          firstRel: it.firstRel,
+          confidencePct: 100,
+          accuracyPct: 100.0,
+          timeFitPct: 100,
+          continuityPct: 100,
+          hwChainPct: 100,
+          methodLabel: 'Exact RTC/NTP Lock',
+          boundaryPct: 100,
+          slopePct: 100,
+          diurnalPct: 100,
+          exactSameBoot: true,
+          chainSolved: true,
+          chainSize: items.length,
+          bootSeq: it.bootSeq,
+          gapStart: gStart,
+          gapEnd: gEnd
+        };
+        continue;
+      }
+
+      // 1. Time-Window Fit (40%)
+      const slackRatio = Math.min(1, it.segSlackSec / Math.max(60, it.segAvailSec));
+      const distFrac = it.minDistSteps / Math.max(1, it.segTotalSteps);
+      const estUncertaintySec = Math.min(it.segSlackSec * 0.65, it.segSlackSec * (0.15 + 0.75 * distFrac));
+      const timeFitPct = Math.round(Math.max(45, Math.min(97, 98 - (estUncertaintySec / 10) - (slackRatio * 35))));
+
+      // 2. Boundary Continuity (35%) — compare entry & exit against actual neighbors
+      const leftNeighbor = i > 0 ? items[i - 1].lastPt : (gBefore ? { t: gBefore.t, h: gBefore.h } : null);
+      const rightNeighbor = i < items.length - 1 ? items[i + 1].firstPt : (gAfter ? { t: gAfter.t, h: gAfter.h } : null);
+      const seams = [];
+      if (leftNeighbor){
+        const sc = seamContinuityScore(leftNeighbor.t, leftNeighbor.h, it.firstPt.t, it.firstPt.h);
+        if (sc !== null) seams.push(sc);
+      }
+      if (rightNeighbor){
+        const sc = seamContinuityScore(it.lastPt.t, it.lastPt.h, rightNeighbor.t, rightNeighbor.h);
+        if (sc !== null) seams.push(sc);
+      }
+      const continuityPct = seams.length ? Math.round(seams.reduce((a, b) => a + b, 0) / seams.length) : 80;
+
+      // 3. HW-Chain Proof (25%)
+      const hasDirectHw = Boolean(hwByBoot[it.sess.bootId] && hwByBoot[it.sess.bootId].length);
+      const hasPrevHw = Boolean(it.sess.prevBootId && hwByBoot[it.sess.prevBootId] && hwByBoot[it.sess.prevBootId].length);
+      const nearExactAnchor = (i + 1 < items.length && items[i + 1].exactBoot > 0 && Math.abs(items[i + 1].bootSeq - it.bootSeq) <= 4) ||
+                              (i > 0 && items[i - 1].exactBoot > 0 && Math.abs(it.bootSeq - items[i - 1].bootSeq) <= 4);
+      let hwChainPct = 85;
+      if (hasDirectHw || nearExactAnchor) hwChainPct = 100;
+      else if (hasPrevHw || it.pts.length >= 5) hwChainPct = 90;
+
+      const accuracyPct = Math.round((0.40 * timeFitPct + 0.35 * continuityPct + 0.25 * hwChainPct) * 10) / 10;
+
+      out[it.sess.bootId] = {
+        startEpoch: it.startEpoch,
+        endEpoch: it.endEpoch,
+        firstRel: it.firstRel,
+        confidencePct: Math.round(accuracyPct),
+        accuracyPct,
+        timeFitPct,
+        continuityPct,
+        hwChainPct,
+        methodLabel: 'Proportional bootSeq Chain',
+        boundaryPct: continuityPct,
+        slopePct: timeFitPct,
+        diurnalPct: hwChainPct,
+        chainSolved: true,
+        chainSize: items.length,
+        bootSeq: it.bootSeq,
+        gapStart: gStart,
+        gapEnd: gEnd
+      };
+    }
+    return out;
   }
 
   // Joint Ordered Multi-Boot Sequence Solver (Dynamic Programming over bootSeq order)
@@ -536,12 +758,18 @@ window.hwEventsList = [];
     const out = {};
     bestStarts.forEach((t0, i) => {
       const m = meta[i];
+      const dpConf = Math.round(Math.min(90, 70 + (K >= 8 ? 12 : 8)));
       out[m.sess.bootId] = {
         startEpoch: Math.round(t0),
         endEpoch: Math.round(t0 + m.spanSec),
         firstRel: m.firstRel,
-        confidencePct: Math.round(Math.min(96, 72 + (K >= 8 ? 14 : 10))),
-        boundaryPct: 88,
+        confidencePct: dpConf,
+        accuracyPct: dpConf,
+        timeFitPct: dpConf,
+        continuityPct: 84,
+        hwChainPct: 80,
+        methodLabel: 'Multi-Boot DP Chain',
+        boundaryPct: 84,
         slopePct: 82,
         diurnalPct: 84,
         chainSolved: true,
@@ -627,6 +855,8 @@ window.hwEventsList = [];
     if (!listEl) return;
 
     if (!keys.length){
+      const batchBtn = document.getElementById('btn-approve-high-acc');
+      if (batchBtn) batchBtn.style.display = 'none';
       listEl.innerHTML = '<div class="ota-meta" style="margin:0;">No un-indexed sessions waiting in Firebase. If both RTC and Wi-Fi/NTP ever drop during a boot, ESP32 Build 15+ saves those readings safely and uploads them here for mathematical &amp; AI time-placement.</div>';
       return;
     }
@@ -648,28 +878,51 @@ window.hwEventsList = [];
       }
       for (const grp of Object.values(byWindow)){
         if (grp.length >= 2){
-          const solved = solveUnindexedChain(grp, validReadings);
+          const solved = solveAnchoredBootSeqChain(grp, validReadings, window.hwEventsList || []) || solveUnindexedChain(grp, validReadings);
           if (solved) Object.assign(chainMap, solved);
         }
       }
     }
-    listEl.innerHTML = keys.map(bootId => {
+
+    // Sort display order chronologically by bootSeq so the user sees the outage in order
+    const sortedKeys = keys.slice().sort((a, b) => Number(unindexedSessions[a].bootSeq || 0) - Number(unindexedSessions[b].bootSeq || 0));
+    let highAccCount = 0;
+
+    listEl.innerHTML = sortedKeys.map(bootId => {
       const s = unindexedSessions[bootId];
       const pts = s.points || [];
       const spanMin = pts.length >= 2 ? Math.max(1, Math.round((pts[pts.length - 1].relSec - pts[0].relSec) / 60)) : 1;
-      const spanLabel = spanMin >= 60 ? (Math.floor(spanMin / 60) + 'h ' + (spanMin % 60) + 'm') : (spanMin + ' min');
-      let preds = unindexedPredictions[bootId] || solveUnindexedSession(s, validReadings);
-      if (chainMap[bootId]){
-        preds = [chainMap[bootId], ...preds.filter(p => Math.abs(p.startEpoch - chainMap[bootId].startEpoch) >= 1800)].slice(0, 3);
+      let basePreds = solveUnindexedSession(s, validReadings);
+      const pool = [];
+      if (chainMap[bootId]) pool.push(chainMap[bootId]);
+      for (const p of basePreds) pool.push(p);
+      // Sort by real accuracyPct descending (exact RTC/NTP lock always wins at 100%)
+      pool.sort((a, b) => (Number(b.accuracyPct ?? b.confidencePct ?? 0) - Number(a.accuracyPct ?? a.confidencePct ?? 0)) || (Number(b.exactSameBoot ? 1 : 0) - Number(a.exactSameBoot ? 1 : 0)));
+      const preds = [];
+      for (const c of pool){
+        if (preds.every(p => Math.abs(p.startEpoch - c.startEpoch) >= 90)){
+          preds.push(c);
+          if (preds.length >= 3) break;
+        }
       }
       unindexedPredictions[bootId] = preds;
+      const bestAcc = preds[0] ? Number(preds[0].accuracyPct ?? preds[0].confidencePct ?? 0) : 0;
+      if (bestAcc >= 90) highAccCount++;
 
       const candHtml = preds.map((c, idx) => {
         const startStr = new Date(c.startEpoch * 1000).toLocaleString();
         const endStr = new Date(c.endEpoch * 1000).toLocaleTimeString();
+        const acc = Number(c.accuracyPct ?? c.confidencePct ?? 0);
+        const accStr = (acc % 1 === 0) ? (acc.toFixed(0) + '%') : (acc.toFixed(1) + '%');
+        const accCls = acc >= 90 ? 'ok' : (acc >= 75 ? 'warn' : 'err');
+        const accVerdict = c.exactSameBoot ? 'Exact Lock' : (acc >= 90 ? 'High · Safe to Add' : (acc >= 75 ? 'Moderate · Review' : 'Low · Check'));
+        const methodTxt = c.methodLabel || (c.exactSameBoot ? 'Exact RTC/NTP Lock' : 'Diurnal/Slope Solver');
+        const subMeta = (c.timeFitPct !== undefined)
+          ? ('Time Fit ' + c.timeFitPct + '% · Continuity ' + c.continuityPct + '% · HW Chain ' + c.hwChainPct + '% · ' + methodTxt)
+          : ('Boundary ' + c.boundaryPct + '% · Slope ' + c.slopePct + '% · Diurnal ' + c.diurnalPct + '%');
         return '<div class="unidx-cand">' +
-          '<div><b>#' + (idx + 1) + ' · ' + c.confidencePct + '% match</b> · ' + escapeHtml(startStr + ' → ' + endStr) +
-          '<div class="ota-meta" style="margin:2px 0 0;">Boundary ' + c.boundaryPct + '% · Slope ' + c.slopePct + '% · Diurnal ' + c.diurnalPct + '%</div></div>' +
+          '<div><b>#' + (idx + 1) + '</b> <span class="status-pill ' + accCls + '" style="margin-right:4px;">Accuracy ' + accStr + ' · ' + accVerdict + '</span> ' + escapeHtml(startStr + ' → ' + endStr) +
+          '<div class="ota-meta" style="margin:2px 0 0;">' + escapeHtml(subMeta) + '</div></div>' +
           '<button type="button" class="btn-primary" style="min-height:30px;padding:4px 10px;font-size:11px;" onclick="approveUnindexedPlacement(\'' + escapeHtml(bootId) + '\',' + c.startEpoch + ')">Approve &amp; Place</button>' +
           '</div>';
       }).join('');
@@ -689,15 +942,25 @@ window.hwEventsList = [];
         '<div class="ota-meta" id="unidx-ai-' + escapeHtml(bootId) + '" style="margin-top:6px;"></div>' +
       '</div>';
     }).join('');
+    const batchBtn = document.getElementById('btn-approve-high-acc');
+    if (batchBtn){
+      if (highAccCount > 0){
+        batchBtn.style.display = '';
+        batchBtn.textContent = 'Approve All ≥90% (' + highAccCount + ')';
+      } else {
+        batchBtn.style.display = 'none';
+      }
+    }
   }
 
-  async function approveUnindexedPlacement(bootId, startEpochSec){
+  async function approveUnindexedPlacement(bootId, startEpochSec, silent){
     const s = unindexedSessions[bootId];
     const host = (typeof getHost === 'function') ? getHost() : '';
-    if (!s || !host || !startEpochSec) return;
+    if (!s || !host || !startEpochSec) return false;
     const pts = (s.points || []).slice().sort((a, b) => a.relSec - b.relSec);
-    if (!pts.length) return;
+    if (!pts.length) return false;
     const firstRel = pts[0].relSec;
+    const lastRel = pts[pts.length - 1].relSec;
     try {
       for (let i = 0; i < pts.length; i += 250){
         const chunk = pts.slice(i, i + 250);
@@ -717,13 +980,63 @@ window.hwEventsList = [];
       await Promise.all(delKeys.map(nk =>
         fetch('https://' + host + '/unindexed/' + encodeURIComponent(nk) + '.json' + getFbAuthParam(), { method: 'DELETE' }).catch(() => {})
       ));
+      // Permanently log recovery in Firebase /dataLossLedger
+      const startEp = Math.round(Number(startEpochSec));
+      const endEp = Math.round(startEp + Math.max(0, lastRel - firstRel));
+      const ledgerRec = {};
+      ledgerRec['dl_rec_' + bootId] = {
+        category: 'recovered',
+        startEpoch: startEp,
+        endEpoch: endEp,
+        durationSec: Math.max(60, endEp - startEp),
+        espRecording: true,
+        pointsAffected: pts.length,
+        bootId: bootId,
+        cause: 'Recovered ' + pts.length + ' offline readings from boot ' + bootId + ' into Firebase',
+        source: 'pwa_recovery'
+      };
+      fetch('https://' + host + '/dataLossLedger.json' + getFbAuthParam(), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(ledgerRec)
+      }).catch(() => {});
+
       delete unindexedSessions[bootId];
-      renderUnindexedRecoveryCard();
-      showToast('Placed ' + pts.length + ' recovered readings into Firebase!');
-      if (typeof fetchReadings === 'function') fetchReadings();
+      if (!silent){
+        renderUnindexedRecoveryCard();
+        showToast('Placed ' + pts.length + ' recovered readings into Firebase!');
+        if (typeof fetchReadings === 'function') fetchReadings();
+        refreshCloudVault(false).then(() => buildLossLedgerFromLocalAndCloud());
+      }
+      return true;
     } catch(err) {
-      showToast('Placement failed: ' + err.message);
+      if (!silent) showToast('Placement failed: ' + err.message);
+      return false;
     }
+  }
+
+  async function approveAllHighAccuracyUnindexed(minAcc){
+    const thresh = Number(minAcc || 90);
+    const targets = Object.keys(unindexedSessions || {}).filter(bid => {
+      const preds = unindexedPredictions[bid] || [];
+      return preds.length && Number(preds[0].accuracyPct ?? preds[0].confidencePct ?? 0) >= thresh;
+    });
+    if (!targets.length){
+      showToast('No sessions meet the ≥' + thresh + '% accuracy threshold');
+      return;
+    }
+    const totalPts = targets.reduce((acc, bid) => acc + ((unindexedSessions[bid].points || []).length), 0);
+    if (!confirm('Place ' + targets.length + ' high-accuracy session(s) (' + totalPts + ' readings, all ≥' + thresh + '% accuracy) into Firebase?')) return;
+    let placed = 0;
+    for (const bid of targets){
+      const best = unindexedPredictions[bid][0];
+      const ok = await approveUnindexedPlacement(bid, best.startEpoch, true);
+      if (ok) placed++;
+    }
+    renderUnindexedRecoveryCard();
+    showToast('Placed ' + placed + '/' + targets.length + ' high-accuracy sessions (' + totalPts + ' readings)!');
+    if (typeof fetchReadings === 'function') fetchReadings();
+    refreshCloudVault(false).then(() => buildLossLedgerFromLocalAndCloud());
   }
 
   function approveCustomUnindexed(bootId){
@@ -1189,11 +1502,15 @@ window.hwEventsList = [];
       const downSec = Number(e.downtimeSec || 0);
       if (dev === 'dht22'){
         const key = 'dl_dht_' + ep + '_' + (e.bootId || 'x');
-        if (!map[key]) map[key] = {
-          _key: key, category: 'dht_failure', startEpoch: ep, endEpoch: ep + downSec, durationSec: downSec,
-          espRecording: false, pointsAffected: Math.round(downSec / 60),
-          bootId: e.bootId || '', cause: cause || 'DHT22 sensor read timeout', source: 'pwa_audit'
-        };
+        // Prefer resolved 'up' event with real downtimeSec over initial 'down' (downtimeSec=0)
+        if (!map[key] || (downSec > 0 && Number(map[key].durationSec || 0) === 0)){
+          map[key] = {
+            _key: key, _saved: map[key] ? map[key]._saved : false,
+            category: 'dht_failure', startEpoch: ep, endEpoch: ep + downSec, durationSec: downSec,
+            espRecording: false, pointsAffected: Math.max(downSec > 0 ? 1 : 0, Math.round(downSec / 60)),
+            bootId: e.bootId || '', cause: cause || 'DHT22 sensor read timeout', source: 'pwa_audit'
+          };
+        }
       } else if (dev === 'boot' && cause.toLowerCase().includes('brownout')){
         const key = 'dl_pwr_' + ep + '_' + (e.bootId || 'x');
         if (!map[key]) map[key] = {
@@ -1243,23 +1560,57 @@ window.hwEventsList = [];
       };
     }
 
-    // 4. Gaps > 5 min in indexed readings with no recovery -> Possibly Lost Forever (or Low Power outage)
+    // 4. Gaps > 5 min in indexed readings — cross-check pending /unindexed sessions & epoch=0 outage hwEvents!
+    const parseFbKeyEpoch = (k) => {
+      const m = String(k || '').match(/^e_(\d{10})_/);
+      return m ? Number(m[1]) : 0;
+    };
     for (let i = 1; i < valid.length; i++){
       const ep1 = Math.round(valid[i - 1].epochMs / 1000);
       const ep2 = Math.round(valid[i].epochMs / 1000);
       const dt = ep2 - ep1;
       if (dt > 300){
         const key = 'dl_gap_' + ep1 + '_' + ep2;
-        if (!map[key]){
-          const nearDht = hw.some(e => String(e.device).toLowerCase() === 'dht22' && Number(e.epoch || 0) >= ep1 && Number(e.epoch || 0) <= ep2);
-          const nearPwr = hw.some(e => String(e.device).toLowerCase() === 'boot' && Number(e.epoch || 0) >= ep1 && Number(e.epoch || 0) <= ep2 && String(e.cause || '').toLowerCase().includes('brownout'));
-          const cat = nearDht ? 'dht_failure' : (nearPwr ? 'low_power' : 'lost_forever');
-          const estPts = Math.max(1, Math.round(dt / 60) - 1);
+        const estPts = Math.max(1, Math.round(dt / 60) - 1);
+        // Check if pending /unindexed sessions cover this gap (proof ESP WAS recording!)
+        const coveringUnidx = unidx.filter(([, u]) => {
+          const lk = Number(u.lastKnownEpoch || 0);
+          const up = Number(u.uploadEpoch || 0);
+          const ex = Number(u.exactBootEpoch || 0);
+          return (up >= ep1 - 120 && up <= ep2 + 300 && (lk === 0 || lk <= ep2)) || (ex >= ep1 && ex <= ep2);
+        });
+        const pendingPts = coveringUnidx.reduce((acc, [, u]) => acc + (Array.isArray(u.points) ? u.points.length : 0), 0);
+
+        const inGapHw = hw.filter(e => {
+          const eEp = Number(e.epoch || 0);
+          if (eEp >= ep1 && eEp <= ep2) return true;
+          if (eEp === 0){
+            const kEp = parseFbKeyEpoch(e._fbKey);
+            if (kEp >= ep1 && kEp <= ep2 + 300) return true;
+          }
+          return false;
+        });
+        const nearDht = inGapHw.some(e => String(e.device).toLowerCase() === 'dht22');
+        const nearPwr = inGapHw.some(e => String(e.device).toLowerCase() === 'boot' && String(e.cause || '').toLowerCase().includes('brownout'));
+
+        if (!map[key] || (pendingPts > 0 && map[key].category === 'lost_forever')){
+          let cat, espRec, causeTxt;
+          if (pendingPts > 0){
+            cat = 'rtc_failure';
+            espRec = true;
+            causeTxt = 'ESP32 recorded ' + pendingPts + '/' + estPts + ' pts offline during ' + fmtDurShort(dt) + ' outage (ready in Un-Indexed Recovery' + (nearPwr ? ' · brownouts detected' : '') + ')';
+          } else {
+            cat = nearDht ? 'dht_failure' : (nearPwr ? 'low_power' : 'lost_forever');
+            espRec = false;
+            causeTxt = cat === 'lost_forever'
+              ? ('Unrecovered gap (' + fmtDurShort(dt) + ', ~' + estPts + ' pts missing — ESP offline/no spool)')
+              : ('Outage gap (' + fmtDurShort(dt) + ') matching ' + cat.replace('_', ' '));
+          }
           map[key] = {
-            _key: key, category: cat, startEpoch: ep1, endEpoch: ep2, durationSec: dt,
-            espRecording: false, pointsAffected: estPts,
-            bootId: '', cause: (cat === 'lost_forever' ? 'Unrecovered gap (' + fmtDurShort(dt) + ', ~' + estPts + ' pts missing — ESP offline/no spool)' : ('Outage gap (' + fmtDurShort(dt) + ') matching ' + cat.replace('_', ' '))),
-            source: 'pwa_audit'
+            _key: key, _saved: map[key] ? map[key]._saved : false,
+            category: cat, startEpoch: ep1, endEpoch: ep2, durationSec: dt,
+            espRecording: espRec, pointsAffected: pendingPts > 0 ? pendingPts : estPts,
+            bootId: '', cause: causeTxt, source: 'pwa_audit'
           };
         }
       }
@@ -1362,7 +1713,15 @@ window.hwEventsList = [];
   window.auditAndSaveLossLedger = auditAndSaveLossLedger;
   window.refreshLossLedger = refreshLossLedger;
 
-  setTimeout(() => { refreshCloudVault(false).then(() => buildLossLedgerFromLocalAndCloud()); }, 3100);
+  setTimeout(() => {
+    refreshCloudVault(false).then(() => {
+      buildLossLedgerFromLocalAndCloud();
+      // Quietly persist any newly discovered loss/recovery records permanently to Firebase
+      if (lossLedgerItems.some(it => !it._saved) && typeof getValidSorted === 'function' && getValidSorted().length > 0){
+        auditAndSaveLossLedger(false);
+      }
+    });
+  }, 3100);
 
   // Expose globally
   window.fetchHwEvents = fetchHwEvents;
@@ -1373,6 +1732,8 @@ window.hwEventsList = [];
   window.triggerEspUnindexedMatch = triggerEspUnindexedMatch;
   window.askGeminiForUnindexed = askGeminiForUnindexed;
   window.solveUnindexedSession = solveUnindexedSession;
+  window.solveAnchoredBootSeqChain = solveAnchoredBootSeqChain;
+  window.approveAllHighAccuracyUnindexed = approveAllHighAccuracyUnindexed;
   window.renderUnindexedRecoveryCard = renderUnindexedRecoveryCard;
 
   setTimeout(() => {

@@ -1,4 +1,4 @@
-// Room Logger — One-Click Repo Zip Deployer & GitHub Actions Monitor (v3.22.0)
+// Room Logger — One-Click Repo Zip Deployer & GitHub Actions Monitor (v3.23.0)
 (function(){
   const LS_REPO = 'rl_gh_repo_v1';
   const LS_BRANCH = 'rl_gh_branch_v1';
@@ -107,7 +107,7 @@
       : (job.inoChanged === false ? '<span class="status-pill ok">room_logger.ino UNCHANGED</span>' : '<span class="minimal-pill-hint">Firmware check pending</span>');
 
     let actionHtml = '<span class="minimal-pill-hint">Waiting for status…</span>';
-    if (job.actionRun){
+    if (job.actionRun && job.actionRun.head_sha === job.commitSha){
       const r = job.actionRun;
       const cls = r.conclusion === 'success' ? 'ok' : ((r.conclusion === 'failure' || r.conclusion === 'cancelled' || r.conclusion === 'timed_out') ? 'err' : 'warn');
       const stTxt = r.conclusion ? (r.status + ' · ' + r.conclusion.toUpperCase()) : String(r.status || 'queued').toUpperCase();
@@ -116,7 +116,9 @@
         (r.html_url ? ('<a href="' + escapeHtml(r.html_url) + '" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:underline;">Open Action</a>') : '') +
         (r.errorDetail ? ('<div class="hw-ev-cause" style="color:var(--err,#f87171);margin-top:4px;">' + escapeHtml(r.errorDetail) + '</div>') : '');
     } else if (job.inoChanged === false && job.stage === 'done'){
-      actionHtml = '<span class="minimal-pill-hint">No firmware change — check GitHub Pages / Actions if needed</span>';
+      actionHtml = '<span class="status-pill ok">SKIPPED</span> <span class="minimal-pill-hint">No firmware change — ESP32 build not triggered (GitHub Pages updates automatically)</span>';
+    } else if (job.inoChanged === true && job.stage === 'done'){
+      actionHtml = '<span class="status-pill warn">QUEUED</span> <span class="minimal-pill-hint">Waiting for GitHub Actions to pick up commit <code>' + escapeHtml((job.commitSha || '').slice(0, 7)) + '</code>…</span>';
     }
 
     const checksHtml = (job.sanityChecks && job.sanityChecks.length)
@@ -147,13 +149,14 @@
     }
     const cfg = getGhConfig();
     try {
-      const res = await fetch('https://api.github.com/repos/' + job.repo + '/actions/runs?per_page=8&_=' + Date.now(), {
+      const res = await fetch('https://api.github.com/repos/' + job.repo + '/actions/runs?per_page=10&_=' + Date.now(), {
         headers: ghHeaders(cfg.pat), cache: 'no-store'
       });
       if (!res.ok) throw new Error('Actions API HTTP ' + res.status);
       const data = await res.json();
       const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
-      const match = runs.find(r => r.head_sha === job.commitSha) || runs[0] || null;
+      // Strictly match the deployed commitSha — never fall back to an older unrelated run!
+      const match = runs.find(r => r.head_sha === job.commitSha) || null;
       if (match){
         let errorDetail = '';
         if (match.conclusion && match.conclusion !== 'success' && cfg.pat){
@@ -185,8 +188,14 @@
           clearInterval(pollTimer);
           pollTimer = null;
         }
+      } else if (job.inoChanged === false){
+        // Firmware did not change and no workflow run exists for this commit — stop polling cleanly
+        if (pollTimer){ clearInterval(pollTimer); pollTimer = null; }
+        renderDeployStatus(job);
       }
-      if (manual && typeof showToast === 'function') showToast('Updated GitHub Actions status');
+      if (manual && typeof showToast === 'function'){
+        showToast(match ? ('Actions: ' + (match.conclusion || match.status)) : (job.inoChanged === false ? 'No firmware build triggered (room_logger.ino unchanged)' : 'Waiting for GitHub Actions run to appear…'));
+      }
     } catch(err){
       if (manual && typeof showToast === 'function') showToast('Actions check failed: ' + err.message);
     }
@@ -195,13 +204,30 @@
   function startActionPolling(){
     if (pollTimer) clearInterval(pollTimer);
     pollDeployActions(false);
+    let ticks = 0;
     pollTimer = setInterval(() => {
+      ticks++;
       const j = loadJob();
-      if (!j || (j.actionRun && j.actionRun.status === 'completed')){
+      if (!j || ticks > 60 || (j.actionRun && j.actionRun.head_sha === j.commitSha && j.actionRun.status === 'completed')){
+        clearInterval(pollTimer); pollTimer = null; return;
+      }
+      if (j.inoChanged === false && ticks >= 2){
         clearInterval(pollTimer); pollTimer = null; return;
       }
       pollDeployActions(false);
     }, 6000);
+  }
+
+  async function fetchRemoteFileSha256(repo, branch, pat, path){
+    try {
+      const res = await fetch('https://api.github.com/repos/' + repo + '/contents/' + path.split('/').map(encodeURIComponent).join('/') + '?ref=' + encodeURIComponent(branch), {
+        headers: Object.assign({}, ghHeaders(pat), { Accept: 'application/vnd.github.raw+json' }),
+        cache: 'no-store'
+      });
+      if (!res.ok) return null;
+      const buf = new Uint8Array(await res.arrayBuffer());
+      return await sha256Hex(buf);
+    } catch(e){ return null; }
   }
 
   async function runOneClickRepoDeploy(){
@@ -217,7 +243,7 @@
     }
     const cfg = getGhConfig();
     if (!cfg.repo || !cfg.repo.includes('/')){ if (typeof showToast === 'function') showToast('Enter GitHub repo as owner/repo'); return; }
-    if (!cfg.pat){ if (typeof showToast === 'function') showToast('Enter your GitHub Personal Access Token (repo + workflow scope)'); return; }
+    if (!cfg.pat){ if (typeof showToast === 'function') showToast('Enter your GitHub Personal Access Token (repo scope)'); return; }
 
     const file = fileInp.files[0];
     if (btn){ btn.disabled = true; btn.textContent = 'Testing & Deploying…'; }
@@ -265,7 +291,7 @@
 
       const byPath = {};
       files.forEach(f => { byPath[f.path] = f; });
-      const required = ['index.html', 'app-version.json', 'ui.js', 'sw.js', 'recovery.js'];
+      const required = ['index.html', 'app-version.json', 'ui.js', 'sw.js', 'recovery.js', 'deploy.js'];
       const missing = required.filter(r => !byPath[r]);
       if (missing.length) throw new Error('Missing required files: ' + missing.join(', '));
 
@@ -273,7 +299,15 @@
       const zipVer = String(verObj.version || '');
       if (!zipVer) throw new Error('app-version.json missing version field');
       job.version = zipVer;
-      job.sanityChecks.push('Core files OK');
+
+      if (byPath['manifest.json']){
+        try { JSON.parse(byPath['manifest.json'].text); }
+        catch(e){ throw new Error('manifest.json invalid JSON: ' + e.message); }
+      }
+      if (!byPath['ui.js'].text.includes("'" + zipVer + "'") && !byPath['ui.js'].text.includes('"' + zipVer + '"')){
+        throw new Error('ui.js APP_VERSION does not match app-version.json (' + zipVer + ')');
+      }
+      job.sanityChecks.push('Core files & v' + zipVer + ' OK');
 
       // JS syntax verification on every .js file
       let jsCount = 0;
@@ -292,12 +326,14 @@
         const inoTxt = byPath['room_logger/room_logger.ino'].text;
         const braceDiff = checkCppBraces(inoTxt);
         if (braceDiff !== 0) throw new Error('room_logger.ino brace mismatch (depth=' + braceDiff + ')');
-        if (inoTxt.includes('esp_task_wdt_reset')) throw new Error('room_logger.ino contains undeclared esp_task_wdt_reset');
+        if (inoTxt.includes('esp_task_wdt_reset') && !inoTxt.includes('esp_task_wdt.h')){
+          throw new Error('room_logger.ino calls esp_task_wdt_reset without #include <esp_task_wdt.h>');
+        }
         newInoSha = await sha256Hex(byPath['room_logger/room_logger.ino'].bytes);
         job.sanityChecks.push('room_logger.ino braces OK');
       }
 
-      // 3. Fetch current repo HEAD & compare room_logger.ino
+      // 3. Fetch current repo HEAD & compare room_logger.ino + workflow file
       job.message = 'Connecting to GitHub (' + cfg.repo + '@' + cfg.branch + ')…';
       renderDeployStatus(job);
 
@@ -311,33 +347,37 @@
       const commitRes = await fetch('https://api.github.com/repos/' + cfg.repo + '/git/commits/' + baseCommitSha, {
         headers: ghHeaders(cfg.pat), cache: 'no-store'
       });
+      if (!commitRes.ok) throw new Error('GitHub base commit lookup failed (HTTP ' + commitRes.status + ')');
       const commitData = await commitRes.json();
       const baseTreeSha = commitData.tree.sha;
 
       // Compare live room_logger/room_logger.ino in repo against zip
       if (newInoSha){
-        try {
-          const oldInoRes = await fetch('https://api.github.com/repos/' + cfg.repo + '/contents/room_logger/room_logger.ino?ref=' + encodeURIComponent(cfg.branch), {
-            headers: Object.assign({}, ghHeaders(cfg.pat), { Accept: 'application/vnd.github.raw+json' }),
-            cache: 'no-store'
-          });
-          if (oldInoRes.ok){
-            const oldBuf = new Uint8Array(await oldInoRes.arrayBuffer());
-            const oldSha = await sha256Hex(oldBuf);
-            job.inoChanged = (oldSha !== newInoSha);
-          } else {
-            job.inoChanged = true;
+        const oldSha = await fetchRemoteFileSha256(cfg.repo, cfg.branch, cfg.pat, 'room_logger/room_logger.ino');
+        job.inoChanged = oldSha ? (oldSha !== newInoSha) : true;
+      }
+
+      // Skip re-uploading unchanged .github/workflows/* files so PATs without 'workflow' scope still succeed!
+      const filesToUpload = [];
+      for (const f of files){
+        if (f.path.startsWith('.github/workflows/')){
+          const localWfSha = await sha256Hex(f.bytes);
+          const remoteWfSha = await fetchRemoteFileSha256(cfg.repo, cfg.branch, cfg.pat, f.path);
+          if (remoteWfSha && remoteWfSha === localWfSha){
+            job.sanityChecks.push('Workflow unchanged (skipped)');
+            continue;
           }
-        } catch(e){ job.inoChanged = null; }
+        }
+        filesToUpload.push(f);
       }
 
       // 4. Create blobs in parallel batches of 6
-      job.message = 'Uploading ' + files.length + ' files to GitHub…';
+      job.message = 'Uploading ' + filesToUpload.length + ' files to GitHub…';
       renderDeployStatus(job);
 
       const treeItems = [];
-      for (let i = 0; i < files.length; i += 6){
-        const batch = files.slice(i, i + 6);
+      for (let i = 0; i < filesToUpload.length; i += 6){
+        const batch = filesToUpload.slice(i, i + 6);
         const created = await Promise.all(batch.map(async f => {
           const bRes = await fetch('https://api.github.com/repos/' + cfg.repo + '/git/blobs', {
             method: 'POST',
@@ -351,7 +391,7 @@
         treeItems.push(...created);
       }
 
-      // 5. Create atomic tree (base_tree preserves icons & .github/workflows outside the zip while replacing every file in zip!)
+      // 5. Create atomic tree (base_tree preserves icons & firmware/latest.bin outside the zip while replacing every file in zip)
       const treeRes = await fetch('https://api.github.com/repos/' + cfg.repo + '/git/trees', {
         method: 'POST',
         headers: Object.assign({}, ghHeaders(cfg.pat), { 'Content-Type': 'application/json' }),
@@ -378,11 +418,14 @@
         headers: Object.assign({}, ghHeaders(cfg.pat), { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ sha: newCommitData.sha })
       });
-      if (!patchRefRes.ok) throw new Error('Branch ref update failed (HTTP ' + patchRefRes.status + ')');
+      if (!patchRefRes.ok){
+        const extra = (patchRefRes.status === 403 || patchRefRes.status === 422) ? ' (ensure PAT has repo + workflow permission if .github/workflows changed)' : '';
+        throw new Error('Branch ref update failed (HTTP ' + patchRefRes.status + ')' + extra);
+      }
 
       job.stage = 'done';
       job.commitSha = newCommitData.sha;
-      job.message = 'Uploaded ' + files.length + ' files atomically to ' + cfg.repo + '@' + cfg.branch;
+      job.message = 'Uploaded ' + filesToUpload.length + ' files atomically to ' + cfg.repo + '@' + cfg.branch;
       job.updatedAt = Date.now();
       saveJob(job);
       renderDeployStatus(job);
@@ -413,26 +456,28 @@
 
     const job = loadJob();
     renderDeployStatus(job);
-    if (job && job.commitSha && (!job.actionRun || job.actionRun.status !== 'completed')){
+    if (job && job.commitSha && job.inoChanged !== false && (!job.actionRun || job.actionRun.head_sha !== job.commitSha || job.actionRun.status !== 'completed')){
       startActionPolling();
-    } else if (!job){
-      // Try restoring last deploy status from Firebase if localStorage was cleared
-      setTimeout(async () => {
-        try {
-          const host = (typeof getHost === 'function') ? getHost() : '';
-          if (!host || typeof appendAuthParam !== 'function') return;
-          const res = await fetch(appendAuthParam('https://' + host + '/deployStatus.json'), { cache: 'no-store' });
-          if (res.ok){
-            const fbJob = await res.json();
-            if (fbJob && fbJob.repo){
-              localStorage.setItem(LS_JOB, JSON.stringify(fbJob));
-              renderDeployStatus(fbJob);
-              if (fbJob.commitSha && (!fbJob.actionRun || fbJob.actionRun.status !== 'completed')) startActionPolling();
+    }
+    // Always check Firebase /deployStatus.json to sync newer status across reloads or devices
+    setTimeout(async () => {
+      try {
+        const host = (typeof getHost === 'function') ? getHost() : '';
+        if (!host || typeof appendAuthParam !== 'function') return;
+        const res = await fetch(appendAuthParam('https://' + host + '/deployStatus.json'), { cache: 'no-store' });
+        if (res.ok){
+          const fbJob = await res.json();
+          const cur = loadJob();
+          if (fbJob && fbJob.repo && (!cur || Number(fbJob.updatedAt || 0) > Number(cur.updatedAt || 0))){
+            localStorage.setItem(LS_JOB, JSON.stringify(fbJob));
+            renderDeployStatus(fbJob);
+            if (fbJob.commitSha && fbJob.inoChanged !== false && (!fbJob.actionRun || fbJob.actionRun.head_sha !== fbJob.commitSha || fbJob.actionRun.status !== 'completed')){
+              startActionPolling();
             }
           }
-        } catch(e){}
-      }, 2800);
-    }
+        }
+      } catch(e){}
+    }, 2400);
   }
 
   window.runOneClickRepoDeploy = runOneClickRepoDeploy;

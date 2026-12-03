@@ -1,4 +1,4 @@
-  const APP_VERSION = '3.22.0';
+  const APP_VERSION = '3.23.0';
   document.getElementById('version-badge').textContent = 'v' + APP_VERSION;
 
   const VIEW_ORDER = ['dashboard', 'graphs', 'controls', 'system'];
