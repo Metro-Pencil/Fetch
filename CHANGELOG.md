@@ -1,3 +1,7 @@
+## v3.24.2 (2026-12-03) — Hardened GitHub Actions ESP32 Build + Randomized Chaos Lab Slices (Dashboard + Workflow)
+- **Fixed GitHub Actions `Install pinned ESP32 core & DHT libraries` Failures (`.github/workflows/build.yml`)**: Increased `arduino-cli` `network.connection_timeout` to `600s`, added a 3× retry loop with backoff around `core update-index`, `core install`, and `lib install`, and added `restore-keys` fallback to `actions/cache@v4`.
+- **Randomized Browser Chaos Stress Tests (`chaos.js`)**: Every browser stress run now selects a random clean window from anywhere across loaded Firebase history (75–155 readings), randomizes chunk count (3–5), randomizes dropped-data hole locations/sizes (18–32% removed), randomizes DHT22 recovery delay (95–205s), and tests both fully-blind and last-chunk-anchored outages.
+
 ## v3.24.1 (2026-12-03) — Reliable Diff-Only One-Click Repo Deployer with Auto-Retry (Dashboard-Only)
 - **Fixed `Error: Failed to fetch` in One-Click Repo Deployer (`deploy.js`)**: Computes exact Git blob SHA-1 locally against the live repo tree (`GET /git/trees/<sha>?recursive=1`) to skip unchanged files (cutting uploads by ~60–80%), uploads changed blobs gently (2 at a time instead of 6 parallel bursts), and adds 3× automatic retry with exponential backoff on transient network / HTTP 429/5xx errors.
 - **Firmware**: Includes `FW_VERSION "3.22.0"` / `FW_BUILD 25` (Chaos Lab).

@@ -457,58 +457,106 @@
     }
   }
 
-  // Instant browser-side harsh stress test using real indexed Firebase readings (never mutates /readings!)
+  // Instant browser-side harsh stress test picking RANDOM windows & RANDOM chunks from RANDOM places across history!
   async function runBrowserChaosStressTest(){
     const valid = (typeof getValidSorted === 'function') ? getValidSorted() : [];
-    if (valid.length < 40){
-      if (typeof showToast === 'function') showToast('Need at least 40 indexed readings loaded to run a Chaos stress test');
+    if (valid.length < 45){
+      if (typeof showToast === 'function') showToast('Need at least 45 indexed readings loaded to run a Chaos stress test');
       return;
     }
     if (typeof window.solveAnchoredBootSeqChain !== 'function'){
       if (typeof showToast === 'function') showToast('Recovery solver not ready yet');
       return;
     }
-    // Pick a clean contiguous recent slice of 90–140 real readings (no huge real gaps inside)
-    const slice = valid.slice(-140).map(r => ({
+
+    const randInt = (lo, hi) => lo + Math.floor(Math.random() * (hi - lo + 1));
+    const allPts = valid.map(r => ({
       ep: Math.round(r.epochMs / 1000),
       t: Number(r.temp !== undefined ? r.temp : r.t),
       h: Number(r.hum !== undefined ? r.hum : r.h)
     }));
+
+    // Split history into clean contiguous segments (no internal real gap > 15 min) so ground truth is 100% pure
+    const cleanSegs = [];
+    let segStart = 0;
+    for (let i = 1; i < allPts.length; i++){
+      if (allPts[i].ep - allPts[i - 1].ep > 900){
+        if (i - segStart >= 55) cleanSegs.push([segStart, i]);
+        segStart = i;
+      }
+    }
+    if (allPts.length - segStart >= 55) cleanSegs.push([segStart, allPts.length]);
+
+    let slice;
+    if (cleanSegs.length){
+      // Weight segment choice by available length, then pick a RANDOM slice inside it
+      const pickedSeg = cleanSegs[randInt(0, cleanSegs.length - 1)];
+      const segLen = pickedSeg[1] - pickedSeg[0];
+      const winLen = Math.min(segLen, randInt(75, Math.min(155, segLen)));
+      const maxOffset = Math.max(0, segLen - winLen);
+      const startOff = pickedSeg[0] + randInt(0, maxOffset);
+      slice = allPts.slice(startOff, startOff + winLen);
+    } else {
+      const winLen = Math.min(allPts.length, randInt(70, 140));
+      const startOff = randInt(0, Math.max(0, allPts.length - winLen));
+      slice = allPts.slice(startOff, startOff + winLen);
+    }
+
     const N = slice.length;
-    const anchorL = 8, anchorR = N - 8;
+    const anchorL = randInt(5, 8);
+    const anchorR = N - randInt(5, 8);
     const mid = anchorR - anchorL;
-    // Harshly drop 5 dead-time holes (~25% of middle data completely deleted) & split into 4 un-indexed cosmetic chunks
-    const holes = [Math.max(1, Math.floor(mid * 0.04)), Math.max(2, Math.floor(mid * 0.06)), Math.max(2, Math.floor(mid * 0.06)), Math.max(2, Math.floor(mid * 0.05)), Math.max(1, Math.floor(mid * 0.04))];
+
+    // Randomize chunk count (3..5), random hole sizes (~18-32% deleted), random chunk lengths, random DHT22 delay
+    const numChunks = randInt(3, 5);
+    const numHoles = numChunks + 1;
+    const targetDrop = Math.max(numHoles, Math.round(mid * (0.18 + Math.random() * 0.14)));
+    const holes = Array.from({ length: numHoles }, () => 1);
+    let remDrop = targetDrop - numHoles;
+    while (remDrop > 0){
+      holes[randInt(0, numHoles - 1)]++;
+      remDrop--;
+    }
     const droppedTotal = holes.reduce((a, b) => a + b, 0);
-    const keepTotal = mid - droppedTotal;
-    const cLens = [Math.floor(keepTotal * 0.30), Math.floor(keepTotal * 0.25), Math.floor(keepTotal * 0.30), 0];
-    cLens[3] = Math.max(2, keepTotal - cLens[0] - cLens[1] - cLens[2]);
+    const keepTotal = Math.max(numChunks * 2, mid - droppedTotal);
+
+    // Randomize chunk lengths (each at least 2 points)
+    const cLens = Array.from({ length: numChunks }, () => 2);
+    let remKeep = keepTotal - numChunks * 2;
+    while (remKeep > 0){
+      cLens[randInt(0, numChunks - 1)]++;
+      remKeep--;
+    }
 
     const syntheticSessions = [];
     const metaTrue = [];
     let cursor = anchorL;
-    let bootSeq = 12;
-    const firstRels = [155, 13, 14, 12]; // Chunk 0 includes simulated 155s DHT22 recovery delay
+    let bootSeq = randInt(8, 22);
+    const dhtChunkIdx = randInt(0, numChunks - 1);
+    const dhtDelaySec = randInt(95, 205);
+    const lockLastChunk = Math.random() < 0.35; // 65% fully blind, 35% last-chunk NTP lock
 
-    for (let k = 0; k < 4; k++){
+    for (let k = 0; k < numChunks; k++){
       cursor += holes[k];
       const sIdx = cursor;
       const eIdx = Math.min(anchorR - 1, sIdx + cLens[k] - 1);
       cursor = eIdx + 1;
       if (eIdx < sIdx) continue;
       if (k > 0) bootSeq += Math.max(2, holes[k] * 2);
+      const firstRel = (k === dhtChunkIdx) ? dhtDelaySec : randInt(11, 22);
       const pts = [];
       for (let i = sIdx; i <= eIdx; i++){
-        pts.push({ relSec: firstRels[k] + (slice[i].ep - slice[sIdx].ep), t: slice[i].t, h: slice[i].h });
+        pts.push({ relSec: firstRel + (slice[i].ep - slice[sIdx].ep), t: slice[i].t, h: slice[i].h });
       }
       const bid = 'chaos_b' + (k + 1);
+      const isExact = (lockLastChunk && k === numChunks - 1);
       syntheticSessions.push({
         bootId: bid,
         bootSeq,
         prevBootId: k > 0 ? ('chaos_b' + k) : 'chaos_b0',
         lastKnownEpoch: slice[anchorL - 1].ep,
         uploadEpoch: slice[anchorR].ep + 10,
-        exactBootEpoch: 0, // Harsh: 100% shaved off wall-clock timestamps!
+        exactBootEpoch: isExact ? (slice[sIdx].ep - firstRel) : 0,
         points: pts
       });
       metaTrue.push({ bid, bootSeq, trueStartEp: slice[sIdx].ep, trueEndEp: slice[eIdx].ep, pts });
@@ -522,10 +570,12 @@
       return ep <= gBeforeEp || ep >= gAfterEp;
     });
 
+    const dhtEp = metaTrue[dhtChunkIdx] ? metaTrue[dhtChunkIdx].trueStartEp : (gBeforeEp + 120);
+    const stormEp = metaTrue[Math.min(1, metaTrue.length - 1)] ? metaTrue[Math.min(1, metaTrue.length - 1)].trueStartEp : (gBeforeEp + 600);
     const cosmeticFaults = [
-      { cosmetic: true, device: 'rtc', cause: 'COSMETIC TEST: Shaved wall-clock timestamps (RTC=2000-0-0 & No NTP)', ep: gBeforeEp + 15 },
-      { cosmetic: true, device: 'dht22', cause: 'COSMETIC TEST: Injected DHT22 NaN/timeout + 155s bus recovery delay', ep: metaTrue[0] ? metaTrue[0].trueStartEp : gBeforeEp + 120 },
-      { cosmetic: true, device: 'boot', cause: 'COSMETIC TEST: Injected Brownout + Watchdog storm & dropped ' + droppedTotal + ' real points across 5 holes', ep: metaTrue[1] ? metaTrue[1].trueStartEp : gBeforeEp + 600 }
+      { cosmetic: true, device: 'rtc', cause: 'COSMETIC TEST: Random slice (' + new Date(gBeforeEp * 1000).toLocaleDateString() + ') — shaved timestamps (RTC=2000-0-0 & No NTP)', ep: gBeforeEp + 15 },
+      { cosmetic: true, device: 'dht22', cause: 'COSMETIC TEST: Injected DHT22 NaN/timeout + ' + dhtDelaySec + 's bus recovery on chunk #' + (dhtChunkIdx + 1), ep: dhtEp },
+      { cosmetic: true, device: 'boot', cause: 'COSMETIC TEST: Injected Brownout/Watchdog storm & dropped ' + droppedTotal + ' real points across ' + numHoles + ' random holes (' + numChunks + ' chunks)', ep: stormEp }
     ];
     const fakeHw = metaTrue.map(m => ({ bootId: m.bid, device: 'boot', epoch: 0, cosmetic: true }));
 
