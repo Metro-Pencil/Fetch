@@ -71,7 +71,7 @@ window.hwEventsList = [];
       const dev = String(e.device || 'hw').toUpperCase();
       const isDown = e.state === 'down';
       const badgeCls = isDown ? 'err' : (dev === 'BOOT' ? 'warn' : 'ok');
-      const stateTxt = isDown ? 'FAILED' : (dev === 'BOOT' ? 'BOOT' : 'RECOVERED');
+      const stateTxt = isDown ? 'REAL FAULT' : (dev === 'BOOT' ? 'REAL BOOT' : 'RECOVERED');
       const when = (e.epoch && Number(e.epoch) > 1600000000)
         ? new Date(Number(e.epoch) * 1000).toLocaleString()
         : ('Uptime ' + Number(e.uptimeSec || 0) + 's (no clock)');
@@ -1654,7 +1654,8 @@ window.hwEventsList = [];
       const espBadge = it.espRecording
         ? '<span class="status-pill ok">ESP Recording</span>'
         : '<span class="status-pill err">Not Recording</span>';
-      const savedBadge = it._saved ? '<span class="minimal-pill-hint">Saved</span>' : '<span class="minimal-pill-hint">Unsaved</span>';
+      const realBadge = '<span class="status-pill ' + (it.category === 'recovered' ? 'ok' : 'err') + '" style="font-size:10px;">REAL</span>';
+      const savedBadge = realBadge + (it._saved ? '<span class="minimal-pill-hint">Saved</span>' : '<span class="minimal-pill-hint">Unsaved</span>');
       const dt = (it.startEpoch && Number(it.startEpoch) > 1600000000)
         ? (new Date(Number(it.startEpoch) * 1000).toLocaleString() + (it.durationSec > 0 ? (' · ' + fmtDurShort(it.durationSec)) : ''))
         : 'Clock unset (epoch=0)';

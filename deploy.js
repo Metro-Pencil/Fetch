@@ -1,4 +1,5 @@
-// Room Logger — One-Click Repo Zip Deployer & GitHub Actions Monitor (v3.23.0)
+// Room Logger — One-Click Repo Zip Deployer & GitHub Actions Monitor (v3.24.1)
+// Features Git SHA-1 diff-only uploads, gentle concurrency (2 at a time), and 3x auto-retry with backoff.
 (function(){
   const LS_REPO = 'rl_gh_repo_v1';
   const LS_BRANCH = 'rl_gh_branch_v1';
@@ -11,7 +12,6 @@
   }
   function saveJob(job){
     try { localStorage.setItem(LS_JOB, JSON.stringify(job)); } catch(e){}
-    // Also mirror non-secret status to Firebase /deployStatus.json so status survives across reloads/devices
     try {
       const host = (typeof getHost === 'function') ? getHost() : '';
       if (host && typeof appendAuthParam === 'function'){
@@ -46,8 +46,38 @@
     return h;
   }
 
-  async function sha256Hex(uint8){
-    const buf = await crypto.subtle.digest('SHA-256', uint8);
+  async function sleepMs(ms){ return new Promise(r => setTimeout(r, ms)); }
+
+  // Resilient fetch with 3x exponential backoff for mobile TLS drops / GitHub secondary rate limits
+  async function ghFetchRetry(url, opts, label){
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 3; attempt++){
+      try {
+        const res = await fetch(url, opts);
+        if (res.ok) return res;
+        if ((res.status === 429 || res.status >= 500) && attempt < 3){
+          await sleepMs(1200 * attempt);
+          continue;
+        }
+        return res;
+      } catch(err){
+        lastErr = err;
+        if (attempt < 3){
+          await sleepMs(1200 * attempt);
+          continue;
+        }
+      }
+    }
+    throw new Error((label ? (label + ': ') : '') + (lastErr ? lastErr.message : 'Network error'));
+  }
+
+  // Exact Git blob SHA-1 ("blob <len>\0" + raw bytes) for zero-upload diffing against repo tree!
+  async function gitBlobSha1Hex(bytes){
+    const header = new TextEncoder().encode('blob ' + bytes.length + '\0');
+    const combined = new Uint8Array(header.length + bytes.length);
+    combined.set(header, 0);
+    combined.set(bytes, header.length);
+    const buf = await crypto.subtle.digest('SHA-1', combined);
     return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
   }
 
@@ -92,7 +122,7 @@
     if (!box) return;
     if (!job){
       if (pill){ pill.textContent = 'Ready'; pill.className = 'status-pill'; }
-      box.innerHTML = '<div class="ota-meta" style="margin:0;">Select a Room Logger <code>.zip</code> file to unzip, sanity-test, and replace your GitHub repo in one atomic commit.</div>';
+      box.innerHTML = '<div class="ota-meta" style="margin:0;">Select a Room Logger <code>.zip</code> file to unzip, sanity-test, and replace changed files in your GitHub repo in one atomic commit.</div>';
       return;
     }
 
@@ -149,19 +179,18 @@
     }
     const cfg = getGhConfig();
     try {
-      const res = await fetch('https://api.github.com/repos/' + job.repo + '/actions/runs?per_page=10&_=' + Date.now(), {
+      const res = await ghFetchRetry('https://api.github.com/repos/' + job.repo + '/actions/runs?per_page=10&_=' + Date.now(), {
         headers: ghHeaders(cfg.pat), cache: 'no-store'
-      });
+      }, 'Actions API');
       if (!res.ok) throw new Error('Actions API HTTP ' + res.status);
       const data = await res.json();
       const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
-      // Strictly match the deployed commitSha — never fall back to an older unrelated run!
       const match = runs.find(r => r.head_sha === job.commitSha) || null;
       if (match){
         let errorDetail = '';
         if (match.conclusion && match.conclusion !== 'success' && cfg.pat){
           try {
-            const jr = await fetch(match.jobs_url, { headers: ghHeaders(cfg.pat), cache: 'no-store' });
+            const jr = await ghFetchRetry(match.jobs_url, { headers: ghHeaders(cfg.pat), cache: 'no-store' }, 'Jobs API');
             if (jr.ok){
               const jd = await jr.json();
               const badJob = (jd.jobs || []).find(j => j.conclusion && j.conclusion !== 'success');
@@ -173,23 +202,15 @@
           } catch(e){}
         }
         job.actionRun = {
-          id: match.id,
-          name: match.name,
-          status: match.status,
-          conclusion: match.conclusion,
-          html_url: match.html_url,
-          head_sha: match.head_sha,
-          errorDetail
+          id: match.id, name: match.name, status: match.status,
+          conclusion: match.conclusion, html_url: match.html_url,
+          head_sha: match.head_sha, errorDetail
         };
         job.updatedAt = Date.now();
         saveJob(job);
         renderDeployStatus(job);
-        if (match.status === 'completed' && pollTimer){
-          clearInterval(pollTimer);
-          pollTimer = null;
-        }
+        if (match.status === 'completed' && pollTimer){ clearInterval(pollTimer); pollTimer = null; }
       } else if (job.inoChanged === false){
-        // Firmware did not change and no workflow run exists for this commit — stop polling cleanly
         if (pollTimer){ clearInterval(pollTimer); pollTimer = null; }
         renderDeployStatus(job);
       }
@@ -211,23 +232,9 @@
       if (!j || ticks > 60 || (j.actionRun && j.actionRun.head_sha === j.commitSha && j.actionRun.status === 'completed')){
         clearInterval(pollTimer); pollTimer = null; return;
       }
-      if (j.inoChanged === false && ticks >= 2){
-        clearInterval(pollTimer); pollTimer = null; return;
-      }
+      if (j.inoChanged === false && ticks >= 2){ clearInterval(pollTimer); pollTimer = null; return; }
       pollDeployActions(false);
     }, 6000);
-  }
-
-  async function fetchRemoteFileSha256(repo, branch, pat, path){
-    try {
-      const res = await fetch('https://api.github.com/repos/' + repo + '/contents/' + path.split('/').map(encodeURIComponent).join('/') + '?ref=' + encodeURIComponent(branch), {
-        headers: Object.assign({}, ghHeaders(pat), { Accept: 'application/vnd.github.raw+json' }),
-        cache: 'no-store'
-      });
-      if (!res.ok) return null;
-      const buf = new Uint8Array(await res.arrayBuffer());
-      return await sha256Hex(buf);
-    } catch(e){ return null; }
   }
 
   async function runOneClickRepoDeploy(){
@@ -266,7 +273,6 @@
       });
       if (!rawEntries.length) throw new Error('Zip archive is empty');
 
-      // Strip common top-level wrapper folder if every file shares one (excluding room_logger/ or .github/)
       const firstSegs = new Set(rawEntries.map(e => e.relPath.split('/')[0]));
       let stripPrefix = '';
       if (firstSegs.size === 1){
@@ -282,7 +288,8 @@
         if (!cleanPath) continue;
         const bytes = await item.entry.async('uint8array');
         const text = isTextPath(cleanPath) ? new TextDecoder('utf-8').decode(bytes) : null;
-        files.push({ path: cleanPath, bytes, text });
+        const gitSha = await gitBlobSha1Hex(bytes);
+        files.push({ path: cleanPath, bytes, text, gitSha });
       }
 
       // 2. Sanity Tests
@@ -309,7 +316,6 @@
       }
       job.sanityChecks.push('Core files & v' + zipVer + ' OK');
 
-      // JS syntax verification on every .js file
       let jsCount = 0;
       for (const f of files){
         if (f.path.endsWith('.js')){
@@ -320,8 +326,6 @@
       }
       job.sanityChecks.push(jsCount + ' JS files syntax OK');
 
-      // Firmware check & SHA-256 comparison
-      let newInoSha = null;
       if (byPath['room_logger/room_logger.ino']){
         const inoTxt = byPath['room_logger/room_logger.ino'].text;
         const braceDiff = checkCppBraces(inoTxt);
@@ -329,79 +333,94 @@
         if (inoTxt.includes('esp_task_wdt_reset') && !inoTxt.includes('esp_task_wdt.h')){
           throw new Error('room_logger.ino calls esp_task_wdt_reset without #include <esp_task_wdt.h>');
         }
-        newInoSha = await sha256Hex(byPath['room_logger/room_logger.ino'].bytes);
         job.sanityChecks.push('room_logger.ino braces OK');
       }
 
-      // 3. Fetch current repo HEAD & compare room_logger.ino + workflow file
-      job.message = 'Connecting to GitHub (' + cfg.repo + '@' + cfg.branch + ')…';
+      // 3. Fetch HEAD & live repo tree in 3 small GETs (for exact SHA-1 diffing!)
+      job.message = 'Comparing ' + files.length + ' files against ' + cfg.repo + '@' + cfg.branch + '…';
       renderDeployStatus(job);
 
-      const refRes = await fetch('https://api.github.com/repos/' + cfg.repo + '/git/ref/heads/' + encodeURIComponent(cfg.branch), {
+      const refRes = await ghFetchRetry('https://api.github.com/repos/' + cfg.repo + '/git/ref/heads/' + encodeURIComponent(cfg.branch), {
         headers: ghHeaders(cfg.pat), cache: 'no-store'
-      });
+      }, 'Branch lookup');
       if (!refRes.ok) throw new Error('GitHub branch lookup failed (HTTP ' + refRes.status + ')');
-      const refData = await refRes.json();
-      const baseCommitSha = refData.object.sha;
+      const baseCommitSha = (await refRes.json()).object.sha;
 
-      const commitRes = await fetch('https://api.github.com/repos/' + cfg.repo + '/git/commits/' + baseCommitSha, {
+      const commitRes = await ghFetchRetry('https://api.github.com/repos/' + cfg.repo + '/git/commits/' + baseCommitSha, {
         headers: ghHeaders(cfg.pat), cache: 'no-store'
-      });
-      if (!commitRes.ok) throw new Error('GitHub base commit lookup failed (HTTP ' + commitRes.status + ')');
-      const commitData = await commitRes.json();
-      const baseTreeSha = commitData.tree.sha;
+      }, 'Base commit lookup');
+      if (!commitRes.ok) throw new Error('Base commit lookup failed (HTTP ' + commitRes.status + ')');
+      const baseTreeSha = (await commitRes.json()).tree.sha;
 
-      // Compare live room_logger/room_logger.ino in repo against zip
-      if (newInoSha){
-        const oldSha = await fetchRemoteFileSha256(cfg.repo, cfg.branch, cfg.pat, 'room_logger/room_logger.ino');
-        job.inoChanged = oldSha ? (oldSha !== newInoSha) : true;
-      }
-
-      // Skip re-uploading unchanged .github/workflows/* files so PATs without 'workflow' scope still succeed!
-      const filesToUpload = [];
-      for (const f of files){
-        if (f.path.startsWith('.github/workflows/')){
-          const localWfSha = await sha256Hex(f.bytes);
-          const remoteWfSha = await fetchRemoteFileSha256(cfg.repo, cfg.branch, cfg.pat, f.path);
-          if (remoteWfSha && remoteWfSha === localWfSha){
-            job.sanityChecks.push('Workflow unchanged (skipped)');
-            continue;
+      const remoteTreeMap = {};
+      try {
+        const trRes = await ghFetchRetry('https://api.github.com/repos/' + cfg.repo + '/git/trees/' + baseTreeSha + '?recursive=1', {
+          headers: ghHeaders(cfg.pat), cache: 'no-store'
+        }, 'Repo tree diff');
+        if (trRes.ok){
+          const trData = await trRes.json();
+          for (const entry of (trData.tree || [])){
+            if (entry.type === 'blob') remoteTreeMap[entry.path] = entry.sha;
           }
         }
-        filesToUpload.push(f);
+      } catch(e){}
+
+      // Detect room_logger.ino change & filter to ONLY changed/new files!
+      if (byPath['room_logger/room_logger.ino']){
+        const liveInoSha = remoteTreeMap['room_logger/room_logger.ino'];
+        job.inoChanged = liveInoSha ? (liveInoSha !== byPath['room_logger/room_logger.ino'].gitSha) : true;
       }
 
-      // 4. Create blobs in parallel batches of 6
-      job.message = 'Uploading ' + filesToUpload.length + ' files to GitHub…';
+      const filesToUpload = files.filter(f => {
+        const liveSha = remoteTreeMap[f.path];
+        return !liveSha || liveSha !== f.gitSha;
+      });
+      const skippedCount = files.length - filesToUpload.length;
+      if (skippedCount > 0) job.sanityChecks.push(skippedCount + ' unchanged skipped');
+
+      if (!filesToUpload.length){
+        job.stage = 'done';
+        job.commitSha = baseCommitSha;
+        job.message = 'Repo already matches v' + zipVer + ' (0 changed files)';
+        job.updatedAt = Date.now();
+        saveJob(job);
+        renderDeployStatus(job);
+        if (typeof showToast === 'function') showToast('Repo already up to date with v' + zipVer);
+        return;
+      }
+
+      // 4. Upload ONLY changed blobs sequentially (1 at a time + 150ms pacing + 3x retry)
+      // Avoids GitHub secondary rate-limit / mobile TLS drops on concurrent POST bursts.
+      const treeItems = [];
+      for (let i = 0; i < filesToUpload.length; i++){
+        const f = filesToUpload[i];
+        job.message = 'Uploading ' + (i + 1) + '/' + filesToUpload.length + ': ' + f.path + '…';
+        renderDeployStatus(job);
+        const bRes = await ghFetchRetry('https://api.github.com/repos/' + cfg.repo + '/git/blobs', {
+          method: 'POST',
+          headers: Object.assign({}, ghHeaders(cfg.pat), { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ content: uint8ToBase64(f.bytes), encoding: 'base64' })
+        }, 'Upload ' + f.path);
+        if (!bRes.ok) throw new Error('Blob upload failed for ' + f.path + ' (HTTP ' + bRes.status + ')');
+        const bData = await bRes.json();
+        treeItems.push({ path: f.path, mode: '100644', type: 'blob', sha: bData.sha });
+        if (i + 1 < filesToUpload.length) await sleepMs(150);
+      }
+
+      // 5. Create atomic tree (base_tree preserves untouched files, icons & firmware/latest.bin)
+      job.message = 'Creating atomic commit on ' + cfg.repo + '@' + cfg.branch + '…';
       renderDeployStatus(job);
 
-      const treeItems = [];
-      for (let i = 0; i < filesToUpload.length; i += 6){
-        const batch = filesToUpload.slice(i, i + 6);
-        const created = await Promise.all(batch.map(async f => {
-          const bRes = await fetch('https://api.github.com/repos/' + cfg.repo + '/git/blobs', {
-            method: 'POST',
-            headers: Object.assign({}, ghHeaders(cfg.pat), { 'Content-Type': 'application/json' }),
-            body: JSON.stringify({ content: uint8ToBase64(f.bytes), encoding: 'base64' })
-          });
-          if (!bRes.ok) throw new Error('Blob upload failed for ' + f.path + ' (HTTP ' + bRes.status + ')');
-          const bData = await bRes.json();
-          return { path: f.path, mode: '100644', type: 'blob', sha: bData.sha };
-        }));
-        treeItems.push(...created);
-      }
-
-      // 5. Create atomic tree (base_tree preserves icons & firmware/latest.bin outside the zip while replacing every file in zip)
-      const treeRes = await fetch('https://api.github.com/repos/' + cfg.repo + '/git/trees', {
+      const treeRes = await ghFetchRetry('https://api.github.com/repos/' + cfg.repo + '/git/trees', {
         method: 'POST',
         headers: Object.assign({}, ghHeaders(cfg.pat), { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ base_tree: baseTreeSha, tree: treeItems })
-      });
+      }, 'Create tree');
       if (!treeRes.ok) throw new Error('Git tree creation failed (HTTP ' + treeRes.status + ')');
       const treeData = await treeRes.json();
 
       // 6. Create single commit & update branch ref
-      const newCommitRes = await fetch('https://api.github.com/repos/' + cfg.repo + '/git/commits', {
+      const newCommitRes = await ghFetchRetry('https://api.github.com/repos/' + cfg.repo + '/git/commits', {
         method: 'POST',
         headers: Object.assign({}, ghHeaders(cfg.pat), { 'Content-Type': 'application/json' }),
         body: JSON.stringify({
@@ -409,15 +428,15 @@
           tree: treeData.sha,
           parents: [baseCommitSha]
         })
-      });
+      }, 'Create commit');
       if (!newCommitRes.ok) throw new Error('Commit creation failed (HTTP ' + newCommitRes.status + ')');
       const newCommitData = await newCommitRes.json();
 
-      const patchRefRes = await fetch('https://api.github.com/repos/' + cfg.repo + '/git/refs/heads/' + encodeURIComponent(cfg.branch), {
+      const patchRefRes = await ghFetchRetry('https://api.github.com/repos/' + cfg.repo + '/git/refs/heads/' + encodeURIComponent(cfg.branch), {
         method: 'PATCH',
         headers: Object.assign({}, ghHeaders(cfg.pat), { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ sha: newCommitData.sha })
-      });
+      }, 'Update branch');
       if (!patchRefRes.ok){
         const extra = (patchRefRes.status === 403 || patchRefRes.status === 422) ? ' (ensure PAT has repo + workflow permission if .github/workflows changed)' : '';
         throw new Error('Branch ref update failed (HTTP ' + patchRefRes.status + ')' + extra);
@@ -425,7 +444,7 @@
 
       job.stage = 'done';
       job.commitSha = newCommitData.sha;
-      job.message = 'Uploaded ' + filesToUpload.length + ' files atomically to ' + cfg.repo + '@' + cfg.branch;
+      job.message = 'Uploaded ' + filesToUpload.length + ' changed file(s) atomically to ' + cfg.repo + '@' + cfg.branch;
       job.updatedAt = Date.now();
       saveJob(job);
       renderDeployStatus(job);
@@ -459,7 +478,6 @@
     if (job && job.commitSha && job.inoChanged !== false && (!job.actionRun || job.actionRun.head_sha !== job.commitSha || job.actionRun.status !== 'completed')){
       startActionPolling();
     }
-    // Always check Firebase /deployStatus.json to sync newer status across reloads or devices
     setTimeout(async () => {
       try {
         const host = (typeof getHost === 'function') ? getHost() : '';

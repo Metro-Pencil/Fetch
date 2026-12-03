@@ -550,6 +550,8 @@
   const PROCESS_SPECS = {
     refreshRollup:      { steps: ['Sent', 'ESP Got Order', 'Building Rollups', 'Rollups Ready'],    mode: 'ack_or_work',     defaultMs: 3800,  timeoutSec: 45 },
     matchUnindexed:     { steps: ['Sent', 'ESP Got Order', 'Matching Slopes', 'Baseline Ready'],    mode: 'ack_or_work',     defaultMs: 4000,  timeoutSec: 45 },
+    runChaosTest:       { steps: ['Sent', 'ESP Got Order', 'Injecting Faults', 'Chaos Run Saved'],  mode: 'ack_or_work',     defaultMs: 4500,  timeoutSec: 50 },
+    setChaosAuto:       { steps: ['Sent', 'ESP Got Order', 'Saving Chaos Mode', 'Synced'],          mode: 'ack',             defaultMs: 2500,  timeoutSec: 30 },
     recomputeAnalytics: { steps: ['Sent', 'ESP Got Order', 'Computing 7 Metrics', 'Analytics Ready'], mode: 'ack_or_work',     defaultMs: 3200,  timeoutSec: 40 },
     otaUrl:             { steps: ['Sent', 'Cloud Sync & DL', 'Flashing OTA', 'New Build Up'],         mode: 'ota_build',       defaultMs: 28000, timeoutSec: 140 },
     reboot:             { steps: ['Sent', 'ESP Got Order', 'Rebooting', 'Back Online'],               mode: 'reboot',          defaultMs: 9000,  timeoutSec: 45 },
@@ -1616,6 +1618,7 @@
     if (path === '/' || !path){
       if (data && typeof data === 'object' && data.ip){
         lastFetchedStatus = data;
+      if (typeof syncChaosAutoCheckbox === 'function') syncChaosAutoCheckbox(data);
         renderStatusUi();
       }
       return;

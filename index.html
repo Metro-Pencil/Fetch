@@ -541,8 +541,8 @@
 <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
 <link rel="preload" as="image" href="bg-backdrop.jpg">
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="base.css?v=3.23.0">
-<link rel="stylesheet" href="themes.css?v=3.23.0">
+<link rel="stylesheet" href="base.css?v=3.24.1">
+<link rel="stylesheet" href="themes.css?v=3.24.1">
 </head>
 <body>
 <!-- Apple Music-style animated halftone backdrop -->
@@ -598,7 +598,7 @@
     <div class="brand">
       <div class="led" id="fb-led"></div>
       <div>
-        <h1>Room Logger <span id="version-badge" style="font-size:10px;color:var(--muted-2);background:var(--panel-2);border:1px solid var(--border);border-radius:999px;padding:2px 7px;vertical-align:middle;margin-left:6px;">v3.23.0</span></h1>
+        <h1>Room Logger <span id="version-badge" style="font-size:10px;color:var(--muted-2);background:var(--panel-2);border:1px solid var(--border);border-radius:999px;padding:2px 7px;vertical-align:middle;margin-left:6px;">v3.24.1</span></h1>
         <div class="sub">esp32 · dht22 · firebase rtdb</div>
       </div>
     </div>
@@ -892,6 +892,7 @@
           <div class="card-head-toggle" style="margin-bottom:4px;">
             <h2>Un-Indexed Data Recovery</h2>
             <div class="card-head-meta">
+              <span class="minimal-pill-hint" id="chaos-global-acc-pill">Algo Accuracy: —</span>
               <span class="minimal-pill-hint" id="unindexed-pill">0 pending</span>
               <span class="expand-chevron" aria-hidden="true">&#9662;</span>
             </div>
@@ -906,6 +907,59 @@
                   <button type="button" class="btn-ghost" onclick="triggerEspUnindexedMatch()">Run Baseline on ESP32</button>
                 </div>
                 <div id="unindexed-list"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Chaos Lab: Cosmetic Fault Injection, Overlay Graphs & Algorithm Accuracy Meter (v3.24.1) -->
+        <div class="card expandable-card" id="card-chaos-lab" onclick="toggleCardExpand(event, this)">
+          <div class="card-head-toggle" style="margin-bottom:4px;">
+            <h2>Chaos Lab · Fault Stress &amp; Accuracy</h2>
+            <div class="card-head-meta">
+              <span class="minimal-pill-hint" id="chaos-acc-pill">No runs yet</span>
+              <span class="expand-chevron" aria-hidden="true">&#9662;</span>
+            </div>
+          </div>
+          <div class="ota-meta">Netflix-style synthetic fault injection: shaves timestamps &amp; drops chunks from a <b>cosmetic copy</b> of real indexed data, tests placement accuracy, and overlays predictions against ground truth — never modifying real <code>/readings</code>.</div>
+          <div class="card-detail-drawer">
+            <div class="card-detail-content">
+              <div class="card-detail-inner-pad">
+                <div id="chaos-accuracy-meter" style="margin-bottom:10px;"></div>
+
+                <div class="controls-row" style="margin-bottom:8px;">
+                  <button type="button" class="btn-primary" onclick="triggerEspChaosTest()">Start Chaos Test on ESP32</button>
+                  <button type="button" class="btn-ghost" onclick="runBrowserChaosStressTest()">Run Instant Browser Stress Test</button>
+                  <button type="button" class="btn-ghost" onclick="fetchChaosLabRuns(true)">Refresh Runs</button>
+                </div>
+
+                <div class="controls-row" style="margin-bottom:10px;align-items:center;">
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+                    <input type="checkbox" id="chaos-auto-toggle" onchange="toggleEspChaosAuto(this.checked)">
+                    <span>Auto Chaos on ESP32 (every 6h when idle + NTP/RTC ≥1h)</span>
+                  </label>
+                </div>
+
+                <div class="controls-row" style="margin-bottom:10px;align-items:center;">
+                  <select id="chaos-run-select" onchange="selectChaosRun(this.value)" style="flex:1;min-width:200px;"></select>
+                  <button type="button" class="btn-ghost" onclick="resetChaosZoom()">Reset Zoom</button>
+                </div>
+
+                <div id="chaos-charts-wrap" style="display:none;">
+                  <div class="controls-row" style="margin-bottom:8px;font-size:12px;">
+                    <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" checked onchange="toggleChaosLayer('gt', this.checked)"> Real Ground Truth</label>
+                    <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" checked onchange="toggleChaosLayer('pred', this.checked)"> Cosmetic Predicted Overlay</label>
+                    <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" checked onchange="toggleChaosLayer('faults', this.checked)"> Cosmetic Fault Markers</label>
+                  </div>
+
+                  <div class="chart-readout" id="chaos-temp-readout" style="font-size:11px;margin-bottom:4px;opacity:0.85;">Hover or tap chart to compare Real vs Cosmetic Predicted</div>
+                  <div style="position:relative;height:210px;margin-bottom:12px;"><canvas id="chaos-temp-chart"></canvas></div>
+
+                  <div class="chart-readout" id="chaos-hum-readout" style="font-size:11px;margin-bottom:4px;opacity:0.85;">Hover or tap chart to compare Real vs Cosmetic Predicted</div>
+                  <div style="position:relative;height:210px;margin-bottom:10px;"><canvas id="chaos-hum-chart"></canvas></div>
+                </div>
+
+                <div id="chaos-run-detail"></div>
               </div>
             </div>
           </div>
@@ -1229,11 +1283,11 @@
           <div class="card-head-toggle" style="margin-bottom:4px;">
             <h2>App Theme &amp; Updates</h2>
             <div class="card-head-meta">
-              <span class="minimal-pill-hint">v3.23.0</span>
+              <span class="minimal-pill-hint">v3.24.1</span>
               <span class="expand-chevron" aria-hidden="true">&#9662;</span>
             </div>
           </div>
-          <div class="ota-meta" id="app-ver-meta">Running <b>v3.23.0</b> · checking GitHub for updates…</div>
+          <div class="ota-meta" id="app-ver-meta">Running <b>v3.24.1</b> · checking GitHub for updates…</div>
           <div class="card-detail-drawer">
             <div class="card-detail-content">
               <div class="card-detail-inner-pad">
@@ -1288,7 +1342,7 @@
     <!-- ==================== 4. SYSTEM (STORAGE, RAM & DIAGNOSTICS) ==================== -->
     <div id="view-system" class="tab-view" role="tabpanel">
       <div class="section-stack">
-        <!-- One-Click Repo Zip Deployer & Actions Monitor (v3.23.0) -->
+        <!-- One-Click Repo Zip Deployer & Actions Monitor (v3.24.1) -->
         <div class="card" id="card-repo-deploy">
           <div class="card-head-toggle" style="margin-bottom:4px;">
             <h2>One-Click Repo Deployer</h2>
@@ -1443,13 +1497,14 @@
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/hammer.js/2.0.8/hammer.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/chartjs-plugin-zoom/2.2.0/chartjs-plugin-zoom.min.js"></script>
-<script defer src="ui.js?v=3.23.0"></script>
-<script defer src="data.js?v=3.23.0"></script>
-<script defer src="cloud.js?v=3.23.0"></script>
-<script defer src="charts.js?v=3.23.0"></script>
-<script defer src="analytics.js?v=3.23.0"></script>
+<script defer src="ui.js?v=3.24.1"></script>
+<script defer src="data.js?v=3.24.1"></script>
+<script defer src="cloud.js?v=3.24.1"></script>
+<script defer src="charts.js?v=3.24.1"></script>
+<script defer src="analytics.js?v=3.24.1"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-<script defer src="recovery.js?v=3.23.0"></script>
-<script defer src="deploy.js?v=3.23.0"></script>
+<script defer src="recovery.js?v=3.24.1"></script>
+<script defer src="deploy.js?v=3.24.1"></script>
+<script defer src="chaos.js?v=3.24.1"></script>
 </body>
 </html>
