@@ -7,7 +7,7 @@
 // It NEVER caches live data (*.firebaseio.com, ESP32 device paths, OTA .bin,
 // or app-version.json).
 
-const SHELL_CACHE = 'room-logger-shell-v53';
+const SHELL_CACHE = 'room-logger-shell-v55';
 const RUNTIME_CACHE = 'room-logger-runtime-v2';
 
 const PRECACHE_ASSETS = [
@@ -15,14 +15,15 @@ const PRECACHE_ASSETS = [
   'index.html',
   'manifest.json',
   'bg-backdrop.jpg',
-  'base.css?v=3.20.0',
-  'themes.css?v=3.20.0',
-  'ui.js?v=3.20.0',
-  'data.js?v=3.20.0',
-  'cloud.js?v=3.20.0',
-  'charts.js?v=3.20.0',
-  'analytics.js?v=3.20.0',
-  'recovery.js?v=3.20.0',
+  'base.css?v=3.22.0',
+  'themes.css?v=3.22.0',
+  'ui.js?v=3.22.0',
+  'data.js?v=3.22.0',
+  'cloud.js?v=3.22.0',
+  'charts.js?v=3.22.0',
+  'analytics.js?v=3.22.0',
+  'recovery.js?v=3.22.0',
+  'deploy.js?v=3.22.0',
   'icon-192.png',
   'icon-512.png',
   'icon-maskable-512.png',
@@ -34,6 +35,7 @@ const PRECACHE_CDN_ASSETS = [
   'https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js',
   'https://cdnjs.cloudflare.com/ajax/libs/hammer.js/2.0.8/hammer.min.js',
   'https://cdnjs.cloudflare.com/ajax/libs/chartjs-plugin-zoom/2.2.0/chartjs-plugin-zoom.min.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js',
 ];
 
 const RUNTIME_HOSTS = new Set([

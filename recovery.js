@@ -861,9 +861,10 @@ window.hwEventsList = [];
     if (pane && !vaultCache) pane.innerHTML = '<div class="ota-meta" style="margin:0;">Scanning permanent Firebase sections…</div>';
 
     const grab = (p, t) => fetchJsonFast(appendAuthParam('https://' + host + p), t || 4500);
-    const [hwRaw, unidxRaw, brief, briefHist, analytics, rollup, hourly48h, perfStats, procTimings, status, cmdQ] = await Promise.all([
+    const [hwRaw, unidxRaw, lossRaw, brief, briefHist, analytics, rollup, hourly48h, perfStats, procTimings, status, cmdQ] = await Promise.all([
       grab('/hwEvents.json'),
       grab('/unindexed.json'),
+      grab('/dataLossLedger.json'),
       grab('/dailyBrief.json'),
       grab('/dailyBriefHistory.json'),
       grab('/analytics.json'),
@@ -883,12 +884,16 @@ window.hwEventsList = [];
       ? Object.entries(unidxRaw).filter(([, v]) => v && Array.isArray(v.points)).sort((a, b) => Number(b[1].uploadEpoch || 0) - Number(a[1].uploadEpoch || 0))
       : [];
     const cmdQEntries = (cmdQ && typeof cmdQ === 'object') ? Object.entries(cmdQ) : [];
+    const lossEntries = (lossRaw && typeof lossRaw === 'object')
+      ? Object.entries(lossRaw).filter(([, v]) => v && typeof v === 'object').sort((a, b) => Number(b[1].startEpoch || 0) - Number(a[1].startEpoch || 0))
+      : [];
 
     vaultCache = {
       fetchedAt: Date.now(),
       readings: validReadings,
       hwEvents,
       unidxEntries,
+      lossEntries,
       brief,
       briefs,
       analytics,
@@ -905,15 +910,16 @@ window.hwEventsList = [];
   }
 
   function computeSevenDayDeletables(){
-    if (!vaultCache) return { total: 0, oldEvents: [], oldBriefs: [], oldUnidx: [], oldCmdQ: [] };
+    if (!vaultCache) return { total: 0, oldEvents: [], oldBriefs: [], oldUnidx: [], oldCmdQ: [], oldLoss: [] };
     const cutoffMs = Date.now() - SEVEN_DAYS_MS;
     const oldEvents = vaultCache.hwEvents.filter(e => e.epoch && Number(e.epoch) * 1000 < cutoffMs);
     const oldBriefs = vaultCache.briefs.filter(b => b.generatedAt && Number(b.generatedAt) < cutoffMs);
     const oldUnidx  = vaultCache.unidxEntries.filter(([, v]) => v.uploadEpoch && Number(v.uploadEpoch) * 1000 < cutoffMs);
     const oldCmdQ   = vaultCache.cmdQEntries.filter(([, v]) => v && v.createdAt && Number(v.createdAt) < cutoffMs);
+    const oldLoss   = (vaultCache.lossEntries || []).filter(([, v]) => v && v.startEpoch && Number(v.startEpoch) * 1000 < cutoffMs);
     return {
-      total: oldEvents.length + oldBriefs.length + oldUnidx.length + oldCmdQ.length,
-      oldEvents, oldBriefs, oldUnidx, oldCmdQ
+      total: oldEvents.length + oldBriefs.length + oldUnidx.length + oldCmdQ.length + oldLoss.length,
+      oldEvents, oldBriefs, oldUnidx, oldCmdQ, oldLoss
     };
   }
 
@@ -934,6 +940,7 @@ window.hwEventsList = [];
     if (del.oldBriefs.length) btns.push('<button type="button" class="btn-ghost" onclick="deleteVaultOldItems(\'briefs\')">Delete ' + del.oldBriefs.length + ' AI Briefs ≥7d</button>');
     if (del.oldUnidx.length)  btns.push('<button type="button" class="btn-ghost" onclick="deleteVaultOldItems(\'unindexed\')">Delete ' + del.oldUnidx.length + ' Un-Indexed ≥7d</button>');
     if (del.oldCmdQ.length)   btns.push('<button type="button" class="btn-ghost" onclick="deleteVaultOldItems(\'cmdQueue\')">Delete ' + del.oldCmdQ.length + ' Queued Cmds ≥7d</button>');
+    if (del.oldLoss.length)   btns.push('<button type="button" class="btn-ghost" onclick="deleteVaultOldItems(\'loss\')">Delete ' + del.oldLoss.length + ' Loss Ledger ≥7d</button>');
 
     banner.style.display = 'block';
     banner.innerHTML =
@@ -980,6 +987,12 @@ window.hwEventsList = [];
           fetch('https://' + host + '/cmdQueue/' + encodeURIComponent(k) + '.json' + getFbAuthParam(), { method: 'DELETE' })
         ));
         showToast('Deleted ' + del.oldCmdQ.length + ' stale queued commands');
+      } else if (category === 'loss' && del.oldLoss.length){
+        if (!confirm('Delete ' + del.oldLoss.length + ' Data Loss Ledger record(s) older than 7 days from Firebase?')) return;
+        await Promise.all(del.oldLoss.map(([k]) =>
+          fetch('https://' + host + '/dataLossLedger/' + encodeURIComponent(k) + '.json' + getFbAuthParam(), { method: 'DELETE' })
+        ));
+        showToast('Deleted ' + del.oldLoss.length + ' loss ledger items ≥7d old');
       }
       await refreshCloudVault(false);
     } catch(err){
@@ -1075,6 +1088,27 @@ window.hwEventsList = [];
       return;
     }
 
+    if (activeVaultTab === 'loss'){
+      const l = vaultCache.lossEntries || [];
+      if (!l.length){
+        pane.innerHTML = '<div class="ota-meta" style="margin:0;">No records in <code>/dataLossLedger</code> yet. Tap <b>Audit &amp; Save to Firebase</b> in the Data Loss &amp; Recovery Ledger card above to scan and persist all loss/recovery events.</div>';
+        return;
+      }
+      pane.innerHTML = l.slice(0, 60).map(([k, v]) => {
+        const dt = v.startEpoch ? new Date(Number(v.startEpoch) * 1000).toLocaleString() : '—';
+        const age = v.startEpoch ? ageDaysFromMs(Number(v.startEpoch) * 1000) : 0;
+        const cat = String(v.category || 'unknown').toUpperCase();
+        const cls = (v.category === 'recovered') ? 'ok' : (v.category === 'lost_forever' ? 'err' : 'warn');
+        const recTxt = v.espRecording ? 'ESP Recording' : 'Not Recording';
+        return '<div class="hw-ev-row"><div class="hw-ev-head"><span class="hw-ev-dev">' + escapeHtml(cat) + '</span>' +
+          '<span class="status-pill ' + cls + '">' + escapeHtml(recTxt) + '</span>' +
+          (age >= 7 ? '<span class="status-pill warn">≥7d old</span>' : '') +
+          '<span class="hw-ev-time">' + escapeHtml(dt) + '</span></div>' +
+          '<div class="hw-ev-cause">' + escapeHtml(v.cause || k) + '</div></div>';
+      }).join('');
+      return;
+    }
+
     // 'rollups' tab
     const nodes = [
       ['/analytics', vaultCache.analytics, '7 live psychrometric & statistical metrics'],
@@ -1083,7 +1117,8 @@ window.hwEventsList = [];
       ['/perfStats', vaultCache.perfStats, 'ESP32 sync compute & upload EWMA'],
       ['/processTimings', vaultCache.procTimings, 'Per-process cloud ETA predictions'],
       ['/status', vaultCache.status, 'Latest ESP32 health, RTC & firmware state'],
-      ['/cmdQueue', vaultCache.cmdQEntries.length ? vaultCache.cmdQEntries : null, 'Queued offline cloud commands (' + vaultCache.cmdQEntries.length + ')']
+      ['/cmdQueue', vaultCache.cmdQEntries.length ? vaultCache.cmdQEntries : null, 'Queued offline cloud commands (' + vaultCache.cmdQEntries.length + ')'],
+      ['/dataLossLedger', (vaultCache.lossEntries && vaultCache.lossEntries.length) ? vaultCache.lossEntries : null, 'Permanent data loss & recovery ledger (' + (vaultCache.lossEntries ? vaultCache.lossEntries.length : 0) + ')']
     ];
     pane.innerHTML = '<table class="rollup-table"><thead><tr><th>Firebase Path</th><th>Size</th><th>Purpose</th></tr></thead><tbody>' +
       nodes.map(([p, obj, desc]) =>
@@ -1122,7 +1157,212 @@ window.hwEventsList = [];
   window.deleteVaultOldItems = deleteVaultOldItems;
   window.downloadFullFirebaseBackup = downloadFullFirebaseBackup;
 
-  setTimeout(() => { refreshCloudVault(false); }, 3100);
+  // ---------- 4. Data Loss & Recovery Ledger (v3.21.0) ----------
+  let activeLossTab = 'all';
+  let lossLedgerItems = [];
+
+  function fmtDurShort(sec){
+    sec = Math.max(0, Math.round(Number(sec || 0)));
+    if (sec < 60) return sec + 's';
+    const m = Math.round(sec / 60);
+    if (m < 60) return m + 'm';
+    const h = Math.floor(m / 60), rem = m % 60;
+    return rem > 0 ? (h + 'h ' + rem + 'm') : (h + 'h');
+  }
+
+  function buildLossLedgerFromLocalAndCloud(){
+    const map = {};
+    // 1. Seed with everything already persisted permanently in Firebase /dataLossLedger
+    const saved = (vaultCache && Array.isArray(vaultCache.lossEntries)) ? vaultCache.lossEntries : [];
+    for (const [k, v] of saved){
+      if (v && typeof v === 'object') map[k] = Object.assign({ _key: k, _saved: true }, v);
+    }
+
+    const hw = (vaultCache && Array.isArray(vaultCache.hwEvents) && vaultCache.hwEvents.length) ? vaultCache.hwEvents : (window.hwEventsList || []);
+    const valid = (typeof getValidSorted === 'function') ? getValidSorted() : [];
+
+    // 2. Classify hwEvents (DHT22 faults, Low Power / Brownout, RTC unset)
+    for (const e of hw){
+      const ep = Number(e.epoch || 0);
+      const dev = String(e.device || '').toLowerCase();
+      const cause = String(e.cause || '');
+      const downSec = Number(e.downtimeSec || 0);
+      if (dev === 'dht22'){
+        const key = 'dl_dht_' + ep + '_' + (e.bootId || 'x');
+        if (!map[key]) map[key] = {
+          _key: key, category: 'dht_failure', startEpoch: ep, endEpoch: ep + downSec, durationSec: downSec,
+          espRecording: false, pointsAffected: Math.round(downSec / 60),
+          bootId: e.bootId || '', cause: cause || 'DHT22 sensor read timeout', source: 'pwa_audit'
+        };
+      } else if (dev === 'boot' && cause.toLowerCase().includes('brownout')){
+        const key = 'dl_pwr_' + ep + '_' + (e.bootId || 'x');
+        if (!map[key]) map[key] = {
+          _key: key, category: 'low_power', startEpoch: ep, endEpoch: ep, durationSec: 0,
+          espRecording: false, pointsAffected: 0,
+          bootId: e.bootId || '', cause: cause, source: 'pwa_audit'
+        };
+      } else if (ep === 0 && dev === 'boot'){
+        const key = 'dl_rtc_' + (e.bootId || 'x') + '_' + (e.uptimeSec || 0);
+        if (!map[key]) map[key] = {
+          _key: key, category: 'rtc_failure', startEpoch: 0, endEpoch: 0, durationSec: 0,
+          espRecording: true, pointsAffected: 0,
+          bootId: e.bootId || '', cause: 'Booted with RTC=2000-0-0 (epoch=0) — ESP32 records offline to /unindexed.txt until NTP syncs', source: 'pwa_audit'
+        };
+      }
+    }
+
+    // 3. Recovered readings & pending un-indexed sessions (proof ESP was recording!)
+    const recGroups = {};
+    for (const r of valid){
+      if (!r.recoveredFrom) continue;
+      const bid = String(r.recoveredFrom);
+      const ep = Math.round(r.epochMs / 1000);
+      if (!recGroups[bid]) recGroups[bid] = { start: ep, end: ep, count: 0 };
+      recGroups[bid].start = Math.min(recGroups[bid].start, ep);
+      recGroups[bid].end = Math.max(recGroups[bid].end, ep);
+      recGroups[bid].count++;
+    }
+    for (const [bid, g] of Object.entries(recGroups)){
+      const key = 'dl_rec_' + bid;
+      if (!map[key]) map[key] = {
+        _key: key, category: 'recovered', startEpoch: g.start, endEpoch: g.end, durationSec: Math.max(60, g.end - g.start),
+        espRecording: true, pointsAffected: g.count,
+        bootId: bid, cause: 'Recovered ' + g.count + ' offline readings from boot ' + bid + ' into Firebase', source: 'pwa_audit'
+      };
+    }
+
+    const unidx = (vaultCache && Array.isArray(vaultCache.unidxEntries)) ? vaultCache.unidxEntries : [];
+    for (const [nk, u] of unidx){
+      const key = 'dl_unidx_' + nk;
+      const ptsN = Array.isArray(u.points) ? u.points.length : 0;
+      const upEp = Number(u.uploadEpoch || 0);
+      if (!map[key]) map[key] = {
+        _key: key, category: 'rtc_failure', startEpoch: Number(u.lastKnownEpoch || upEp), endEpoch: upEp,
+        durationSec: ptsN * 60, espRecording: true, pointsAffected: ptsN,
+        bootId: u.bootId || '', cause: 'Pending un-indexed session (' + ptsN + ' pts recorded offline without RTC/NTP)', source: 'pwa_audit'
+      };
+    }
+
+    // 4. Gaps > 5 min in indexed readings with no recovery -> Possibly Lost Forever (or Low Power outage)
+    for (let i = 1; i < valid.length; i++){
+      const ep1 = Math.round(valid[i - 1].epochMs / 1000);
+      const ep2 = Math.round(valid[i].epochMs / 1000);
+      const dt = ep2 - ep1;
+      if (dt > 300){
+        const key = 'dl_gap_' + ep1 + '_' + ep2;
+        if (!map[key]){
+          const nearDht = hw.some(e => String(e.device).toLowerCase() === 'dht22' && Number(e.epoch || 0) >= ep1 && Number(e.epoch || 0) <= ep2);
+          const nearPwr = hw.some(e => String(e.device).toLowerCase() === 'boot' && Number(e.epoch || 0) >= ep1 && Number(e.epoch || 0) <= ep2 && String(e.cause || '').toLowerCase().includes('brownout'));
+          const cat = nearDht ? 'dht_failure' : (nearPwr ? 'low_power' : 'lost_forever');
+          const estPts = Math.max(1, Math.round(dt / 60) - 1);
+          map[key] = {
+            _key: key, category: cat, startEpoch: ep1, endEpoch: ep2, durationSec: dt,
+            espRecording: false, pointsAffected: estPts,
+            bootId: '', cause: (cat === 'lost_forever' ? 'Unrecovered gap (' + fmtDurShort(dt) + ', ~' + estPts + ' pts missing — ESP offline/no spool)' : ('Outage gap (' + fmtDurShort(dt) + ') matching ' + cat.replace('_', ' '))),
+            source: 'pwa_audit'
+          };
+        }
+      }
+    }
+
+    lossLedgerItems = Object.values(map).sort((a, b) => (Number(b.startEpoch || 0) - Number(a.startEpoch || 0)));
+    renderLossLedgerCard();
+  }
+
+  function renderLossLedgerCard(){
+    const sumEl = document.getElementById('loss-ledger-summary');
+    const listEl = document.getElementById('loss-ledger-list');
+    const pillEl = document.getElementById('loss-ledger-pill');
+    const recEl = document.getElementById('loss-esp-state-pill');
+    if (!listEl) return;
+
+    const cnt = { dht_failure: 0, low_power: 0, rtc_failure: 0, recovered: 0, lost_forever: 0 };
+    let recPts = 0, lostPts = 0, lostSec = 0;
+    for (const it of lossLedgerItems){
+      if (cnt[it.category] !== undefined) cnt[it.category]++;
+      if (it.category === 'recovered') recPts += Number(it.pointsAffected || 0);
+      if (it.category === 'lost_forever'){ lostPts += Number(it.pointsAffected || 0); lostSec += Number(it.durationSec || 0); }
+    }
+    if (pillEl) pillEl.textContent = lossLedgerItems.length + ' records';
+    if (recEl) recEl.textContent = (cnt.rtc_failure + cnt.recovered) > 0 ? 'Offline Proof Active' : 'Permanent';
+
+    if (sumEl){
+      sumEl.innerHTML =
+        '<div class="rollup-box"><div class="rollup-box-title">Recovered (ESP Recorded)</div><div class="rollup-box-val">' + recPts + ' pts</div><div class="rollup-box-sub">Sessions: <b>' + cnt.recovered + '</b> · RTC Unset: <b>' + cnt.rtc_failure + '</b></div></div>' +
+        '<div class="rollup-box"><div class="rollup-box-title">Possibly Lost Forever</div><div class="rollup-box-val">' + fmtDurShort(lostSec) + '</div><div class="rollup-box-sub">~' + lostPts + ' pts · DHT: <b>' + cnt.dht_failure + '</b> · Power: <b>' + cnt.low_power + '</b></div></div>';
+    }
+
+    const filtered = activeLossTab === 'all' ? lossLedgerItems : lossLedgerItems.filter(it => it.category === activeLossTab);
+    if (!filtered.length){
+      listEl.innerHTML = '<div class="ota-meta" style="margin:0;">No data loss or recovery records in this category yet.</div>';
+      return;
+    }
+    listEl.innerHTML = filtered.slice(0, 50).map(it => {
+      const catLabel = String(it.category || 'gap').replace('_', ' ').toUpperCase();
+      const cls = it.category === 'recovered' ? 'ok' : (it.category === 'lost_forever' ? 'err' : 'warn');
+      const espBadge = it.espRecording
+        ? '<span class="status-pill ok">ESP Recording</span>'
+        : '<span class="status-pill err">Not Recording</span>';
+      const savedBadge = it._saved ? '<span class="minimal-pill-hint">Saved</span>' : '<span class="minimal-pill-hint">Unsaved</span>';
+      const dt = (it.startEpoch && Number(it.startEpoch) > 1600000000)
+        ? (new Date(Number(it.startEpoch) * 1000).toLocaleString() + (it.durationSec > 0 ? (' · ' + fmtDurShort(it.durationSec)) : ''))
+        : 'Clock unset (epoch=0)';
+      return '<div class="hw-ev-row"><div class="hw-ev-head"><span class="hw-ev-dev">' + escapeHtml(catLabel) + '</span>' +
+        '<span class="status-pill ' + cls + '">' + (it.pointsAffected ? (it.pointsAffected + ' pts') : 'Event') + '</span>' +
+        espBadge + savedBadge +
+        '<span class="hw-ev-time">' + escapeHtml(dt) + '</span></div>' +
+        '<div class="hw-ev-cause">' + escapeHtml(it.cause || '—') + '</div></div>';
+    }).join('');
+  }
+
+  function switchLossTab(tab){
+    activeLossTab = tab || 'all';
+    document.querySelectorAll('#loss-cat-tabs .ai-saved-tab').forEach(b => {
+      b.classList.toggle('active', b.dataset.ltab === activeLossTab);
+    });
+    renderLossLedgerCard();
+  }
+
+  async function auditAndSaveLossLedger(showFeedback){
+    const host = (typeof getHost === 'function') ? getHost() : '';
+    buildLossLedgerFromLocalAndCloud();
+    if (!host){ if (showFeedback && typeof showToast === 'function') showToast('Set Firebase RTDB host first'); return; }
+    const unsaved = lossLedgerItems.filter(it => !it._saved);
+    if (!unsaved.length){
+      if (showFeedback && typeof showToast === 'function') showToast('All ' + lossLedgerItems.length + ' loss ledger records already saved in Firebase');
+      return;
+    }
+    const patchObj = {};
+    for (const it of unsaved){
+      const clean = Object.assign({}, it);
+      const k = clean._key;
+      delete clean._key; delete clean._saved;
+      patchObj[k] = clean;
+    }
+    try {
+      const res = await fetch('https://' + host + '/dataLossLedger.json' + getFbAuthParam(), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patchObj)
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (showFeedback && typeof showToast === 'function') showToast('Saved ' + unsaved.length + ' loss/recovery records permanently to Firebase');
+      await refreshCloudVault(false);
+      buildLossLedgerFromLocalAndCloud();
+    } catch(err){
+      if (showFeedback && typeof showToast === 'function') showToast('Save failed: ' + err.message);
+    }
+  }
+
+  function refreshLossLedger(){
+    refreshCloudVault(false).then(() => buildLossLedgerFromLocalAndCloud());
+  }
+
+  window.switchLossTab = switchLossTab;
+  window.auditAndSaveLossLedger = auditAndSaveLossLedger;
+  window.refreshLossLedger = refreshLossLedger;
+
+  setTimeout(() => { refreshCloudVault(false).then(() => buildLossLedgerFromLocalAndCloud()); }, 3100);
 
   // Expose globally
   window.fetchHwEvents = fetchHwEvents;

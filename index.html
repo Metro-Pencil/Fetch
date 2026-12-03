@@ -541,8 +541,8 @@
 <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
 <link rel="preload" as="image" href="bg-backdrop.jpg">
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="base.css?v=3.20.0">
-<link rel="stylesheet" href="themes.css?v=3.20.0">
+<link rel="stylesheet" href="base.css?v=3.22.0">
+<link rel="stylesheet" href="themes.css?v=3.22.0">
 </head>
 <body>
 <!-- Apple Music-style animated halftone backdrop -->
@@ -598,7 +598,7 @@
     <div class="brand">
       <div class="led" id="fb-led"></div>
       <div>
-        <h1>Room Logger <span id="version-badge" style="font-size:10px;color:var(--muted-2);background:var(--panel-2);border:1px solid var(--border);border-radius:999px;padding:2px 7px;vertical-align:middle;margin-left:6px;">v3.20.0</span></h1>
+        <h1>Room Logger <span id="version-badge" style="font-size:10px;color:var(--muted-2);background:var(--panel-2);border:1px solid var(--border);border-radius:999px;padding:2px 7px;vertical-align:middle;margin-left:6px;">v3.22.0</span></h1>
         <div class="sub">esp32 · dht22 · firebase rtdb</div>
       </div>
     </div>
@@ -1228,11 +1228,11 @@
           <div class="card-head-toggle" style="margin-bottom:4px;">
             <h2>App Theme &amp; Updates</h2>
             <div class="card-head-meta">
-              <span class="minimal-pill-hint">v3.20.0</span>
+              <span class="minimal-pill-hint">v3.22.0</span>
               <span class="expand-chevron" aria-hidden="true">&#9662;</span>
             </div>
           </div>
-          <div class="ota-meta" id="app-ver-meta">Running <b>v3.20.0</b> · checking GitHub for updates…</div>
+          <div class="ota-meta" id="app-ver-meta">Running <b>v3.22.0</b> · checking GitHub for updates…</div>
           <div class="card-detail-drawer">
             <div class="card-detail-content">
               <div class="card-detail-inner-pad">
@@ -1287,6 +1287,60 @@
     <!-- ==================== 4. SYSTEM (STORAGE, RAM & DIAGNOSTICS) ==================== -->
     <div id="view-system" class="tab-view" role="tabpanel">
       <div class="section-stack">
+        <!-- One-Click Repo Zip Deployer & Actions Monitor (v3.22.0) -->
+        <div class="card" id="card-repo-deploy">
+          <div class="card-head-toggle" style="margin-bottom:4px;">
+            <h2>One-Click Repo Deployer</h2>
+            <div class="card-head-meta">
+              <span class="status-pill" id="deploy-status-pill">Ready</span>
+            </div>
+          </div>
+          <div class="ota-meta">Drop the latest Room Logger <code>.zip</code> here to unzip, sanity-test JS/INO, atomically replace all files on GitHub in 1 commit, and track Actions build status even after closing the app.</div>
+
+          <div class="grid grid-cols-1" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-top:8px;">
+            <input type="text" id="gh-repo-input" placeholder="owner/repo (e.g. metro-pencil/Fetch)" autocomplete="off" />
+            <input type="text" id="gh-branch-input" placeholder="Branch (main)" autocomplete="off" />
+            <input type="password" id="gh-pat-input" placeholder="GitHub PAT (saved locally)" autocomplete="off" />
+          </div>
+          <div class="controls-row" style="margin:10px 0 8px;">
+            <input type="file" id="gh-zip-input" accept=".zip" style="max-width:240px;" />
+            <button type="button" class="btn-primary" id="btn-gh-deploy" onclick="runOneClickRepoDeploy()">Test &amp; Deploy Zip to Repo</button>
+            <button type="button" class="btn-ghost" onclick="pollDeployActions(true)">Check Actions</button>
+          </div>
+          <div id="deploy-status-box"></div>
+        </div>
+
+        <!-- Dedicated Data Loss & Recovery Ledger (v3.21.0) -->
+        <div class="card" id="card-loss-ledger">
+          <div class="card-head-toggle" style="margin-bottom:4px;">
+            <h2>Data Loss &amp; Recovery Ledger</h2>
+            <div class="card-head-meta">
+              <span class="status-pill ok" id="loss-ledger-pill">Scanning…</span>
+              <span class="minimal-pill-hint" id="loss-esp-state-pill">Permanent</span>
+            </div>
+          </div>
+          <div class="ota-meta" id="loss-ledger-meta">Tracks why data was missed (DHT22 fault, Low Power, RTC unset), whether ESP32 was still recording offline, what was recovered, and gaps possibly lost forever. Saved permanently to Firebase <code>/dataLossLedger</code>.</div>
+
+          <div class="controls-row" style="margin:10px 0 8px;">
+            <button type="button" class="btn-primary" id="btn-audit-loss" onclick="auditAndSaveLossLedger(true)">Audit &amp; Save to Firebase</button>
+            <button type="button" class="btn-ghost" onclick="refreshLossLedger()">Refresh Ledger</button>
+          </div>
+
+          <div class="rollup-grid" id="loss-ledger-summary"></div>
+
+          <div class="ai-saved-tabs" id="loss-cat-tabs" style="margin-top:8px;">
+            <button type="button" class="ai-saved-tab active" data-ltab="all" onclick="switchLossTab('all')">All</button>
+            <button type="button" class="ai-saved-tab" data-ltab="dht_failure" onclick="switchLossTab('dht_failure')">DHT22 Fail</button>
+            <button type="button" class="ai-saved-tab" data-ltab="low_power" onclick="switchLossTab('low_power')">Low Power</button>
+            <button type="button" class="ai-saved-tab" data-ltab="rtc_failure" onclick="switchLossTab('rtc_failure')">RTC Unset</button>
+            <button type="button" class="ai-saved-tab" data-ltab="recovered" onclick="switchLossTab('recovered')">Recovered</button>
+            <button type="button" class="ai-saved-tab" data-ltab="lost_forever" onclick="switchLossTab('lost_forever')">Lost Forever</button>
+          </div>
+          <div class="vault-pane" id="loss-ledger-list">
+            <div class="ota-meta" style="margin:0;">Scanning readings, fault logs &amp; Firebase ledger…</div>
+          </div>
+        </div>
+
         <!-- Dedicated Firebase Data Vault & Permanent Archive Explorer (v3.19.0) -->
         <div class="card" id="card-cloud-vault">
           <div class="card-head-toggle" style="margin-bottom:4px;">
@@ -1309,6 +1363,7 @@
             <button type="button" class="ai-saved-tab active" data-vtab="events" onclick="switchVaultTab('events')">Fault &amp; Boot Log</button>
             <button type="button" class="ai-saved-tab" data-vtab="readings" onclick="switchVaultTab('readings')">Readings</button>
             <button type="button" class="ai-saved-tab" data-vtab="unindexed" onclick="switchVaultTab('unindexed')">Un-Indexed</button>
+            <button type="button" class="ai-saved-tab" data-vtab="loss" onclick="switchVaultTab('loss')">Loss Ledger</button>
             <button type="button" class="ai-saved-tab" data-vtab="briefs" onclick="switchVaultTab('briefs')">AI Briefs</button>
             <button type="button" class="ai-saved-tab" data-vtab="rollups" onclick="switchVaultTab('rollups')">Rollups &amp; Meta</button>
           </div>
@@ -1387,11 +1442,13 @@
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/hammer.js/2.0.8/hammer.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/chartjs-plugin-zoom/2.2.0/chartjs-plugin-zoom.min.js"></script>
-<script defer src="ui.js?v=3.20.0"></script>
-<script defer src="data.js?v=3.20.0"></script>
-<script defer src="cloud.js?v=3.20.0"></script>
-<script defer src="charts.js?v=3.20.0"></script>
-<script defer src="analytics.js?v=3.20.0"></script>
-<script defer src="recovery.js?v=3.20.0"></script>
+<script defer src="ui.js?v=3.22.0"></script>
+<script defer src="data.js?v=3.22.0"></script>
+<script defer src="cloud.js?v=3.22.0"></script>
+<script defer src="charts.js?v=3.22.0"></script>
+<script defer src="analytics.js?v=3.22.0"></script>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script defer src="recovery.js?v=3.22.0"></script>
+<script defer src="deploy.js?v=3.22.0"></script>
 </body>
 </html>
