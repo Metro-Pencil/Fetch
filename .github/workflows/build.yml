@@ -58,7 +58,8 @@ jobs:
             local n=1
             until "$@"; do
               if [ $n -ge 3 ]; then return 1; fi
-              echo "Attempt $n failed; retrying in $((n * 10))s..."
+              echo "Attempt $n failed; clearing partial downloads & retrying in $((n * 10))s..."
+              rm -rf /home/runner/.arduino15/staging/packages/*
               sleep $((n * 10))
               n=$((n + 1))
             done

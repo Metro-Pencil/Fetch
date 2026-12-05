@@ -2962,7 +2962,7 @@ void logHwEvent(const char* device, const char* state, const String& cause, unsi
   Serial.println("[HwEvent] " + line);
   if (strcmp(device, "dht22") == 0 && strcmp(state, "up") == 0 && downtimeSec > 0) {
     recordDataLossLedgerEvent("dht_failure", (ep > downtimeSec ? ep - downtimeSec : ep), ep, false, (int)(downtimeSec / 60), cause);
-  } else if (strcmp(device, "rtc") == 0 && strcmp(state, "up") == 0 && downtimeSec > 0 && !timeSynced) {
+  } else if (strcmp(device, "rtc") == 0 && strcmp(state, "up") == 0 && downtimeSec > 0 && ep == 0) {
     // Only log rtc_failure to the data-loss ledger if system clock was actually unset;
     // late I2C recovery while NTP is already syncing readings is NOT data loss.
     recordDataLossLedgerEvent("rtc_failure", (ep > downtimeSec ? ep - downtimeSec : ep), ep, true, (int)(downtimeSec / 60), cause);
