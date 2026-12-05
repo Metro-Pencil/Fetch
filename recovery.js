@@ -1501,12 +1501,16 @@ window.hwEventsList = [];
       const cause = String(e.cause || '');
       const downSec = Number(e.downtimeSec || 0);
       if (dev === 'dht22'){
-        const key = 'dl_dht_' + ep + '_' + (e.bootId || 'x');
-        // Prefer resolved 'up' event with real downtimeSec over initial 'down' (downtimeSec=0)
-        if (!map[key] || (downSec > 0 && Number(map[key].durationSec || 0) === 0)){
+        // On DHT22 'up' recovery events, ep is the END of the outage, so startEpoch = ep - downSec
+        const sEp = (downSec > 0 && ep > downSec) ? (ep - downSec) : ep;
+        const eEp = ep;
+        // Skip if ESP32 already logged an overlapping dht_failure entry for the same outage
+        const alreadyLogged = Object.values(map).some(x => x.category === 'dht_failure' && x.source === 'esp32' && Number(x.durationSec || 0) > 0 && Math.abs(Number(x.endEpoch || 0) - eEp) <= 120);
+        const key = 'dl_dht_' + sEp + '_' + (e.bootId || 'x');
+        if (!alreadyLogged && (!map[key] || (downSec > 0 && Number(map[key].durationSec || 0) === 0))){
           map[key] = {
             _key: key, _saved: map[key] ? map[key]._saved : false,
-            category: 'dht_failure', startEpoch: ep, endEpoch: ep + downSec, durationSec: downSec,
+            category: 'dht_failure', startEpoch: sEp, endEpoch: eEp, durationSec: downSec,
             espRecording: false, pointsAffected: Math.max(downSec > 0 ? 1 : 0, Math.round(downSec / 60)),
             bootId: e.bootId || '', cause: cause || 'DHT22 sensor read timeout', source: 'pwa_audit'
           };
@@ -1627,20 +1631,62 @@ window.hwEventsList = [];
     const recEl = document.getElementById('loss-esp-state-pill');
     if (!listEl) return;
 
+    // Deduplicated interval merger: prevents double/triple-counting when dl_gap_*, dl_dht_*, and esp32 rows overlap
+    const mergeSpanSec = (spans) => {
+      const clean = spans.filter(([a, b]) => a > 1600000000 && b > a).sort((x, y) => x[0] - y[0]);
+      if (!clean.length) return 0;
+      let total = 0, curS = clean[0][0], curE = clean[0][1];
+      for (let i = 1; i < clean.length; i++){
+        if (clean[i][0] <= curE) curE = Math.max(curE, clean[i][1]);
+        else { total += (curE - curS); curS = clean[i][0]; curE = clean[i][1]; }
+      }
+      return total + (curE - curS);
+    };
+    // Helper: check if an interval actually has healthy readings inside (catches old forward-shifted dl_dht_* & false hw-i2c OK rtc_failure)
+    const validRdgs = (typeof getValidSorted === 'function') ? getValidSorted() : [];
+    const hasHealthyReadingsInside = (sEp, eEp) => {
+      if (!validRdgs.length || eEp <= sEp + 120) return false;
+      const sMs = (sEp + 60) * 1000, eMs = (eEp - 60) * 1000;
+      let lo = 0, hi = validRdgs.length - 1, found = 0;
+      while (lo <= hi){ const mid = (lo + hi) >> 1; if (validRdgs[mid].epochMs < sMs) lo = mid + 1; else hi = mid - 1; }
+      for (let i = lo; i < validRdgs.length && validRdgs[i].epochMs <= eMs; i++){ found++; if (found >= 2) return true; }
+      return false;
+    };
     const cnt = { dht_failure: 0, low_power: 0, rtc_failure: 0, recovered: 0, lost_forever: 0 };
-    let recPts = 0, lostPts = 0, lostSec = 0;
+    let recPts = 0;
+    const allLostSpans = [], pwrSpans = [], dhtSpans = [], unkSpans = [];
     for (const it of lossLedgerItems){
-      if (cnt[it.category] !== undefined) cnt[it.category]++;
-      if (it.category === 'recovered') recPts += Number(it.pointsAffected || 0);
-      if (it.category === 'lost_forever'){ lostPts += Number(it.pointsAffected || 0); lostSec += Number(it.durationSec || 0); }
+      const cat = it.category;
+      const causeStr = String(it.cause || '');
+      // Ignore false historical rtc_failure entries where RTC recovered while NTP was already recording
+      if (cat === 'rtc_failure' && causeStr.startsWith('hw-i2c OK')) continue;
+      if (cnt[cat] !== undefined) cnt[cat]++;
+      if (cat === 'recovered'){ recPts += Number(it.pointsAffected || 0); continue; }
+      const sEp = Number(it.startEpoch || 0);
+      const dur = Number(it.durationSec || 0);
+      const eEp = Number(it.endEpoch || 0) > sEp ? Number(it.endEpoch) : (sEp + dur);
+      if (dur <= 0 || sEp < 1600000000) continue;
+      // Skip old forward-shifted dl_dht_* entries whose window actually contains healthy readings
+      if (hasHealthyReadingsInside(sEp, eEp)) continue;
+      if (cat === 'low_power' || cat === 'dht_failure' || cat === 'lost_forever'){
+        allLostSpans.push([sEp, eEp]);
+        if (cat === 'low_power') pwrSpans.push([sEp, eEp]);
+        else if (cat === 'dht_failure') dhtSpans.push([sEp, eEp]);
+        else unkSpans.push([sEp, eEp]);
+      }
     }
+    const lostSec = mergeSpanSec(allLostSpans);
+    const pwrSec = mergeSpanSec(pwrSpans);
+    const dhtSec = mergeSpanSec(dhtSpans);
+    const unkSec = mergeSpanSec(unkSpans);
+    const lostPts = Math.round(lostSec / 60);
     if (pillEl) pillEl.textContent = lossLedgerItems.length + ' records';
     if (recEl) recEl.textContent = (cnt.rtc_failure + cnt.recovered) > 0 ? 'Offline Proof Active' : 'Permanent';
 
     if (sumEl){
       sumEl.innerHTML =
         '<div class="rollup-box"><div class="rollup-box-title">Recovered (ESP Recorded)</div><div class="rollup-box-val">' + recPts + ' pts</div><div class="rollup-box-sub">Sessions: <b>' + cnt.recovered + '</b> · RTC Unset: <b>' + cnt.rtc_failure + '</b></div></div>' +
-        '<div class="rollup-box"><div class="rollup-box-title">Possibly Lost Forever</div><div class="rollup-box-val">' + fmtDurShort(lostSec) + '</div><div class="rollup-box-sub">~' + lostPts + ' pts · DHT: <b>' + cnt.dht_failure + '</b> · Power: <b>' + cnt.low_power + '</b></div></div>';
+        '<div class="rollup-box"><div class="rollup-box-title">True Total Lost (Deduplicated)</div><div class="rollup-box-val">' + fmtDurShort(lostSec) + '</div><div class="rollup-box-sub">~' + lostPts + ' pts · Power: <b>' + fmtDurShort(pwrSec) + '</b> · DHT: <b>' + fmtDurShort(dhtSec) + '</b> · Unk: <b>' + fmtDurShort(unkSec) + '</b></div></div>';
     }
 
     const filtered = activeLossTab === 'all' ? lossLedgerItems : lossLedgerItems.filter(it => it.category === activeLossTab);

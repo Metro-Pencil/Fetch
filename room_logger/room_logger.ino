@@ -1569,12 +1569,28 @@ bool connectToAnyOpenNetwork() {
   return false;
 }
 
+// Brownout-loop survival shield: tracks consecutive ESP_RST_BROWNOUT resets in NVS.
+// On >=2 consecutive brownouts, skips WiFi at boot and records offline at 80MHz (~30mA)
+// with periodic 5dBm flush windows so weak batteries/USB rails never cause data loss.
+volatile uint32_t consecBrownouts = 0;
+volatile bool brownoutSurvivalMode = false;
+volatile bool brownoutWifiAwake = false;
+unsigned long brownoutPhaseStartMs = 0;
+unsigned long brownoutWifiOnlineMs = 0;
+bool wifiMultiInitialized = false;
+
 void connectWiFi() {
   WiFi.persistent(false);      // prevent stale BSSID/channel caching across hotspot restarts
   WiFi.setAutoReconnect(true);
   WiFi.mode(WIFI_STA);
-  for (size_t i = 0; i < wifiNetworks.size(); i++) {
-    wifiMulti.addAP(wifiNetworks[i].ssid.c_str(), wifiNetworks[i].password.c_str());
+  // Nerf TX power immediately BEFORE any scan/association spike (prevents 350-400mA brownouts)
+  WiFi.setTxPower((consecBrownouts >= 1 || brownoutSurvivalMode) ? WIFI_POWER_5dBm : WIFI_POWER_11dBm);
+  esp_wifi_set_ps((consecBrownouts >= 1 || brownoutSurvivalMode) ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
+  if (!wifiMultiInitialized) {
+    for (size_t i = 0; i < wifiNetworks.size(); i++) {
+      wifiMulti.addAP(wifiNetworks[i].ssid.c_str(), wifiNetworks[i].password.c_str());
+    }
+    wifiMultiInitialized = true;
   }
 }
 
@@ -1714,8 +1730,9 @@ struct ScopedCpuBoost {
     if (cpuBoostRefCount == 0) needBoost = true;
     cpuBoostRefCount++;
     portEXIT_CRITICAL(&cpuBoostMux);
-    if (needBoost && getCpuFrequencyMhz() < 240) {
-      setCpuFrequencyMhz(240);
+    uint32_t maxBoostMhz = (consecBrownouts >= 1 || brownoutSurvivalMode) ? 80 : 160;
+    if (needBoost && getCpuFrequencyMhz() < maxBoostMhz) {
+      setCpuFrequencyMhz(maxBoostMhz);
     }
   }
   ~ScopedCpuBoost() {
@@ -1725,7 +1742,7 @@ struct ScopedCpuBoost {
     if (cpuBoostRefCount == 0) needRestore = true;
     portEXIT_CRITICAL(&cpuBoostMux);
     if (needRestore) {
-      uint32_t targetMhz = (powerMode == POWER_NORMAL) ? 240 : 80;
+      uint32_t targetMhz = (consecBrownouts >= 1 || brownoutSurvivalMode) ? 80 : ((powerMode == POWER_NORMAL) ? 160 : 80);
       if (getCpuFrequencyMhz() != targetMhz) setCpuFrequencyMhz(targetMhz);
     }
   }
@@ -1781,8 +1798,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.22.0"
-#define FW_BUILD   25
+#define FW_VERSION "3.24.4"
+#define FW_BUILD   26
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -1842,6 +1859,7 @@ void saveTelemetryToNvsLocked() {
   telemPrefs.putULong("crash", telemCrashCount);
   telemPrefs.putString("lrst", telemLastReset);
   telemPrefs.putString("rlog", telemResetLog);
+  telemPrefs.putULong("cbrn", consecBrownouts);
   telemPrefs.end();
   telemLastSaveMs = millis();
 }
@@ -1872,11 +1890,21 @@ void loadAndInitTelemetryOnBoot() {
     telemBootCount         = telemPrefs.getULong("boots", 0);
     telemCrashCount        = telemPrefs.getULong("crash", 0);
     telemResetLog          = telemPrefs.getString("rlog", "");
+    consecBrownouts        = telemPrefs.getULong("cbrn", 0);
     telemPrefs.end();
   }
 
+  esp_reset_reason_t rstReason = esp_reset_reason();
   bool isCrash = false;
-  telemLastReset = String(resetReasonLabel(esp_reset_reason(), isCrash));
+  telemLastReset = String(resetReasonLabel(rstReason, isCrash));
+  if (rstReason == ESP_RST_BROWNOUT) {
+    consecBrownouts++;
+    brownoutSurvivalMode = (consecBrownouts >= 2);
+  } else if (consecBrownouts >= 2) {
+    // Recovering from a brownout storm via Power-On/manual reset: stay cautious (5dBm/80MHz) for 90s
+    consecBrownouts = 1;
+    brownoutSurvivalMode = false;
+  }
   time_t nowSec = time(nullptr);
   uint32_t ts = ((unsigned long)nowSec >= MIN_VALID_EPOCH) ? (uint32_t)nowSec : 0;
   String entry = telemLastReset + "@" + String(ts);
@@ -2763,17 +2791,59 @@ static String sanitizeCsvField(String s) {
 void recordDataLossLedgerEvent(const char* category, unsigned long startEp, unsigned long endEp, bool espRecording, int ptsAffected, const String& cause) {
   if (!fsReady) return;
   unsigned long dur = (endEp > startEp) ? (endEp - startEp) : 0;
-  String line = String(category) + "|" + String(startEp) + "|" + String(endEp) + "|" + String(dur) + "|" +
-                String(espRecording ? 1 : 0) + "|" + String(ptsAffected) + "|" + currentBootId + "|" +
-                String(currentBootSeq) + "|" + sanitizeCsvField(cause);
+  String safeCause = sanitizeCsvField(cause);
   if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-    File wf = LittleFS.open(LOSS_LEDGER_FILE, "a");
-    if (wf) {
-      if (wf.size() < 16384) {
-        wf.println(line);
-        lossLedgerDirty = true;
+    // Roll up consecutive low_power brownout events into a single span with real durationSec
+    // instead of flooding the ledger with dozens of 0s rows.
+    bool rolledUp = false;
+    if (strcmp(category, "low_power") == 0 && LittleFS.exists(LOSS_LEDGER_FILE)) {
+      String allLines[64];
+      int cnt = 0;
+      File rf = LittleFS.open(LOSS_LEDGER_FILE, "r");
+      if (rf) {
+        while (rf.available() && cnt < 64) {
+          String l = rf.readStringUntil('\n');
+          l.trim();
+          if (l.length() >= 10) allLines[cnt++] = l;
+        }
+        rf.close();
       }
-      wf.close();
+      if (cnt > 0 && allLines[cnt - 1].startsWith("low_power|")) {
+        String prev = allLines[cnt - 1];
+        int p1 = prev.indexOf('|');
+        int p2 = (p1 >= 0) ? prev.indexOf('|', p1 + 1) : -1;
+        if (p1 >= 0 && p2 > p1) {
+          unsigned long prevStart = strtoul(prev.substring(p1 + 1, p2).c_str(), nullptr, 10);
+          unsigned long mergedStart = (prevStart >= MIN_VALID_EPOCH) ? prevStart : startEp;
+          unsigned long mergedEnd = (endEp >= mergedStart) ? endEp : mergedStart;
+          unsigned long mergedDur = (mergedEnd > mergedStart) ? (mergedEnd - mergedStart) : 0;
+          int estPts = (int)(mergedDur / 60);
+          String mergedCause = "Brownout storm (" + String(consecBrownouts) + " resets, " + safeCause + ")";
+          allLines[cnt - 1] = "low_power|" + String(mergedStart) + "|" + String(mergedEnd) + "|" +
+                              String(mergedDur) + "|0|" + String(estPts) + "|" + currentBootId + "|" +
+                              String(currentBootSeq) + "|" + sanitizeCsvField(mergedCause);
+          File wf = LittleFS.open(LOSS_LEDGER_FILE, "w");
+          if (wf) {
+            for (int i = 0; i < cnt; i++) wf.println(allLines[i]);
+            wf.close();
+            lossLedgerDirty = true;
+            rolledUp = true;
+          }
+        }
+      }
+    }
+    if (!rolledUp) {
+      String line = String(category) + "|" + String(startEp) + "|" + String(endEp) + "|" + String(dur) + "|" +
+                    String(espRecording ? 1 : 0) + "|" + String(ptsAffected) + "|" + currentBootId + "|" +
+                    String(currentBootSeq) + "|" + safeCause;
+      File wf = LittleFS.open(LOSS_LEDGER_FILE, "a");
+      if (wf) {
+        if (wf.size() < 16384) {
+          wf.println(line);
+          lossLedgerDirty = true;
+        }
+        wf.close();
+      }
     }
     if (fsMutex != NULL) xSemaphoreGive(fsMutex);
   }
@@ -2794,11 +2864,18 @@ bool syncLossLedgerToFirebase() {
   time_t nowSec = time(nullptr);
   unsigned long fallbackEp = ((unsigned long)nowSec >= MIN_VALID_EPOCH) ? (unsigned long)nowSec : 0;
 
+  String remainingLines = "";
   if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
     if (LittleFS.exists(LOSS_LEDGER_FILE)) {
       File rf = LittleFS.open(LOSS_LEDGER_FILE, "r");
       if (rf) {
-        while (rf.available() && n < 40) {
+        while (rf.available()) {
+          if (n >= 40) {
+            String rem = rf.readStringUntil('\n');
+            rem.trim();
+            if (rem.length() >= 10) remainingLines += rem + "\n";
+            continue;
+          }
           String l = rf.readStringUntil('\n');
           l.trim();
           if (l.length() < 10) continue;
@@ -2861,8 +2938,14 @@ bool syncLossLedgerToFirebase() {
   if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
   if (code == 200) {
     if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-      LittleFS.remove(LOSS_LEDGER_FILE);
-      lossLedgerDirty = false;
+      if (remainingLines.length() > 0) {
+        File wf = LittleFS.open(LOSS_LEDGER_FILE, "w");
+        if (wf) { wf.print(remainingLines); wf.close(); }
+        lossLedgerDirty = true;
+      } else {
+        LittleFS.remove(LOSS_LEDGER_FILE);
+        lossLedgerDirty = false;
+      }
       if (fsMutex != NULL) xSemaphoreGive(fsMutex);
     }
     return true;
@@ -2879,7 +2962,9 @@ void logHwEvent(const char* device, const char* state, const String& cause, unsi
   Serial.println("[HwEvent] " + line);
   if (strcmp(device, "dht22") == 0 && strcmp(state, "up") == 0 && downtimeSec > 0) {
     recordDataLossLedgerEvent("dht_failure", (ep > downtimeSec ? ep - downtimeSec : ep), ep, false, (int)(downtimeSec / 60), cause);
-  } else if (strcmp(device, "rtc") == 0 && strcmp(state, "up") == 0 && downtimeSec > 0) {
+  } else if (strcmp(device, "rtc") == 0 && strcmp(state, "up") == 0 && downtimeSec > 0 && !timeSynced) {
+    // Only log rtc_failure to the data-loss ledger if system clock was actually unset;
+    // late I2C recovery while NTP is already syncing readings is NOT data loss.
     recordDataLossLedgerEvent("rtc_failure", (ep > downtimeSec ? ep - downtimeSec : ep), ep, true, (int)(downtimeSec / 60), cause);
   } else if (strcmp(device, "boot") == 0 && cause.indexOf("Brownout") >= 0) {
     recordDataLossLedgerEvent("low_power", ep, ep, false, 0, cause);
@@ -5790,10 +5875,12 @@ String buildHealthStatusJson() {
           ",\"hum\":" + (isnan(lastHum) ? String("null") : String(lastHum, 0)) +
           "},";
 
-  int cpuMhz = (powerMode == POWER_NORMAL) ? NORMAL_CPU_MHZ : POWER_SAVING_CPU_MHZ;
+  int cpuMhz = (int)getCpuFrequencyMhz();
   json += "\"power\":{\"mode\":\"" + String(powerModeName(powerMode)) + "\"" +
           ",\"cpuMhz\":" + String(cpuMhz) +
           ",\"readIntervalMs\":" + String(effectiveReadUploadIntervalMs()) +
+          ",\"brownoutSurvival\":" + String(brownoutSurvivalMode ? "true" : "false") +
+          ",\"consecBrownouts\":" + String(consecBrownouts) +
           "},";
   unsigned long otaSlotKb = (unsigned long)(ESP.getFreeSketchSpace() / 1024UL);
   unsigned long sketchKb  = (unsigned long)(ESP.getSketchSize() / 1024UL);
@@ -6108,19 +6195,25 @@ void loadPowerMode() {
 // Applies hardware WiFi modem sleep + TX power settings for the current mode.
 // Caller must hold wifiMutex (or be inside setup() before tasks start).
 void applyWifiRadioProfileLocked(PowerMode mode) {
+  if (consecBrownouts >= 1 || brownoutSurvivalMode) {
+    esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
+    WiFi.setTxPower(WIFI_POWER_5dBm);
+    return;
+  }
   switch (mode) {
     case POWER_NORMAL:
-      esp_wifi_set_ps(WIFI_PS_NONE);
-      WiFi.setTxPower(WIFI_POWER_19_5dBm);
+      // Permanently capped from 19.5dBm -> 11dBm + MIN_MODEM to eliminate 350-400mA brownout spikes
+      esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+      WiFi.setTxPower(WIFI_POWER_11dBm);
       break;
     case POWER_LOW:
       esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-      WiFi.setTxPower(WIFI_POWER_15dBm);
+      WiFi.setTxPower(WIFI_POWER_8_5dBm);
       break;
     case POWER_MEDIUM:
     case POWER_HIGH:
       esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
-      WiFi.setTxPower(WIFI_POWER_11dBm);
+      WiFi.setTxPower(WIFI_POWER_7dBm);
       break;
   }
 }
@@ -6345,6 +6438,67 @@ void wifiMaintenanceTask(void* param) {
         xSemaphoreGive(wifiMutex);
       }
       continue;
+    }
+
+    // Clear cautious brownout counter once device survives 90s stably without browning out
+    if (!brownoutSurvivalMode && consecBrownouts > 0 && now >= 90000UL) {
+      consecBrownouts = 0;
+      saveTelemetryToNvs();
+      if (xSemaphoreTake(wifiMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+        applyWifiRadioProfileLocked(powerMode);
+        xSemaphoreGive(wifiMutex);
+      }
+      setCpuFrequencyMhz((powerMode == POWER_NORMAL) ? 160 : POWER_SAVING_CPU_MHZ);
+      Serial.println("[BrownoutShield] 90s stable uptime reached -- cleared brownout caution state.");
+    }
+
+    // Brownout-Loop Survival Shield: keep WiFi completely OFF at 80MHz (~30mA) for 10-20 min
+    // so sensorUploadTask captures every reading safely to LittleFS, then gently probe WiFi at 5dBm.
+    if (brownoutSurvivalMode) {
+      unsigned long offlineWindowMs = (consecBrownouts >= 4) ? (20UL * 60UL * 1000UL) : (10UL * 60UL * 1000UL);
+      const unsigned long probeWindowMs = 90UL * 1000UL;
+      if (!brownoutWifiAwake) {
+        if (now - brownoutPhaseStartMs < offlineWindowMs) continue;
+        if (xSemaphoreTake(wifiMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+          connectWiFi();
+          applyWifiRadioProfileLocked(powerMode);
+          lastConnectedSSID = "";
+          xSemaphoreGive(wifiMutex);
+          brownoutWifiAwake = true;
+          brownoutPhaseStartMs = now;
+          brownoutWifiOnlineMs = 0;
+          lastCheckLocal = 0;
+          Serial.println("[BrownoutShield] Waking WiFi gently at 5dBm/80MHz for 90s queue flush...");
+        }
+      } else {
+        if (WiFi.status() == WL_CONNECTED) {
+          if (brownoutWifiOnlineMs == 0) brownoutWifiOnlineMs = now;
+          if (now - brownoutWifiOnlineMs >= 45000UL) {
+            // Survived 45s connected at 5dBm without browning out -> power rail has recovered!
+            consecBrownouts = 0;
+            brownoutSurvivalMode = false;
+            brownoutWifiAwake = false;
+            saveTelemetryToNvs();
+            if (xSemaphoreTake(wifiMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+              applyWifiRadioProfileLocked(powerMode);
+              xSemaphoreGive(wifiMutex);
+            }
+            setCpuFrequencyMhz((powerMode == POWER_NORMAL) ? 160 : POWER_SAVING_CPU_MHZ);
+            Serial.println("[BrownoutShield] Power rail stable -- exiting Brownout Survival Mode!");
+          }
+        } else if (now - brownoutPhaseStartMs >= probeWindowMs) {
+          fbSseClose();
+          if (xSemaphoreTake(wifiMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+            WiFi.mode(WIFI_OFF);
+            lastConnectedSSID = "";
+            xSemaphoreGive(wifiMutex);
+          }
+          brownoutWifiAwake = false;
+          brownoutPhaseStartMs = now;
+          Serial.println("[BrownoutShield] Probe window done -- turning WiFi OFF to keep logging offline.");
+          continue;
+        }
+      }
     }
 
     // High Power Saving duty-cycle: keep WiFi off for HIGH_POWER_SLEEP_MS, then
@@ -6693,31 +6847,43 @@ void setup() {
 
   pinMode(BUTTON_PIN, INPUT_PULLUP);
 
-  setCpuFrequencyMhz(powerMode == POWER_NORMAL ? NORMAL_CPU_MHZ : POWER_SAVING_CPU_MHZ);
-
-  Serial.println("Connecting to WiFi (" + String(wifiNetworks.size()) + " network(s) configured)...");
-  connectWiFi();
-  applyWifiRadioProfileLocked(powerMode);
+  if (consecBrownouts >= 1 || brownoutSurvivalMode) {
+    setCpuFrequencyMhz(POWER_SAVING_CPU_MHZ); // 80MHz cuts digital draw ~55%
+  } else {
+    setCpuFrequencyMhz(powerMode == POWER_NORMAL ? 160 : POWER_SAVING_CPU_MHZ);
+  }
   configTime(0, 0, "pool.ntp.org", "time.nist.gov");
 
-  if (timeSynced) {
-    wifiMulti.run(5000);
-    Serial.println("RTC already provided the time -- connecting to WiFi in the background.");
+  if (brownoutSurvivalMode) {
+    WiFi.mode(WIFI_OFF);
+    brownoutWifiAwake = false;
+    brownoutPhaseStartMs = millis();
+    Serial.println("[BrownoutShield] Consecutive brownouts (" + String(consecBrownouts) +
+                   ") -- skipping WiFi at boot! Recording offline at 80MHz (~30mA).");
   } else {
-    // Each wifiMulti.run(6000) already scans and waits up to 6s; 2 tries (~12-15s)
-    // is plenty at boot before handing off to wifiMaintenanceTask in the background.
-    for (int attempt = 0; attempt < 2 && WiFi.status() != WL_CONNECTED; attempt++) {
-      if (wifiMulti.run(6000) == WL_CONNECTED) break;
-      delay(300);
-      Serial.print(".");
-    }
-    if (WiFi.status() != WL_CONNECTED) {
-      connectToAnyOpenNetwork();
-    }
-  }
+    Serial.println("Connecting to WiFi (" + String(wifiNetworks.size()) + " network(s) configured, TX capped)...");
+    connectWiFi();
+    applyWifiRadioProfileLocked(powerMode);
 
-  if (onNetworkConnected()) publishStatusToFirebase();
-  syncTimeSources();
+    if (timeSynced) {
+      wifiMulti.run(5000);
+      Serial.println("RTC already provided the time -- connecting to WiFi in the background.");
+    } else {
+      // Each wifiMulti.run(6000) already scans and waits up to 6s; 2 tries (~12-15s)
+      // is plenty at boot before handing off to wifiMaintenanceTask in the background.
+      for (int attempt = 0; attempt < 2 && WiFi.status() != WL_CONNECTED; attempt++) {
+        if (wifiMulti.run(6000) == WL_CONNECTED) break;
+        delay(300);
+        Serial.print(".");
+      }
+      if (WiFi.status() != WL_CONNECTED) {
+        connectToAnyOpenNetwork();
+      }
+    }
+
+    if (onNetworkConnected()) publishStatusToFirebase();
+    syncTimeSources();
+  }
 
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println();
