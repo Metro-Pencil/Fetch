@@ -1,9 +1,9 @@
 {
-  "version": "3.24.4",
-  "build": 26,
-  "commit": "99e8b68",
-  "builtAt": "2026-12-05T08:48:00Z",
-  "sizeBytes": 1451936,
-  "sha256": "9162011e1b06f24591ea8afee405eb4780648b7da6c92a48e9eb687850f4f351",
+  "version": "3.24.6",
+  "build": 28,
+  "commit": "9fb4317",
+  "builtAt": "2026-12-07T14:26:39Z",
+  "sizeBytes": 1452352,
+  "sha256": "229bbf8c0d1dfadbf7edecf091de4d4ff9ad473a360e8c65964fb41c03a6f4a2",
   "file": "firmware/latest.bin"
 }
