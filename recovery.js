@@ -888,7 +888,13 @@ window.hwEventsList = [];
     const sortedKeys = keys.slice().sort((a, b) => Number(unindexedSessions[a].bootSeq || 0) - Number(unindexedSessions[b].bootSeq || 0));
     let highAccCount = 0;
 
-    listEl.innerHTML = sortedKeys.map(bootId => {
+    const espPend = Number(window._espPendingQueueCount || 0);
+    const drainWarnHtml = espPend > 0
+      ? '<div class="unidx-card" style="border-color:var(--amber,#f59e0b);background:rgba(245,158,11,0.08);margin-bottom:10px;">' +
+        '<div class="hw-ev-head"><span class="hw-ev-dev">⏳ Indexed Queue Still Uploading</span><span class="status-pill warn">' + espPend + ' rows left</span></div>' +
+        '<div class="ota-meta" style="margin:4px 0 0;">ESP32 is still flushing real timestamped readings to Firebase. Wait until the offline queue hits <b>0</b> (then Refresh) before approving placements so backward &amp; forward anchors are complete.</div></div>'
+      : '';
+    listEl.innerHTML = drainWarnHtml + sortedKeys.map(bootId => {
       const s = unindexedSessions[bootId];
       const pts = s.points || [];
       const spanMin = pts.length >= 2 ? Math.max(1, Math.round((pts[pts.length - 1].relSec - pts[0].relSec) / 60)) : 1;
@@ -923,7 +929,7 @@ window.hwEventsList = [];
         return '<div class="unidx-cand">' +
           '<div><b>#' + (idx + 1) + '</b> <span class="status-pill ' + accCls + '" style="margin-right:4px;">Accuracy ' + accStr + ' · ' + accVerdict + '</span> ' + escapeHtml(startStr + ' → ' + endStr) +
           '<div class="ota-meta" style="margin:2px 0 0;">' + escapeHtml(subMeta) + '</div></div>' +
-          '<button type="button" class="btn-primary" style="min-height:30px;padding:4px 10px;font-size:11px;" onclick="approveUnindexedPlacement(\'' + escapeHtml(bootId) + '\',' + c.startEpoch + ')">Approve &amp; Place</button>' +
+          '<button type="button" class="btn-primary" style="min-height:30px;padding:4px 10px;font-size:11px;" data-job-key="apv-' + escapeHtml(bootId) + '-' + idx + '" onclick="runBtnJob(this,\'apv-' + escapeHtml(bootId) + '-' + idx + '\',() => approveUnindexedPlacement(\'' + escapeHtml(bootId) + '\',' + c.startEpoch + '),\'Placing…\',\'Placed\')">Approve &amp; Place</button>' +
           '</div>';
       }).join('');
 
@@ -936,15 +942,16 @@ window.hwEventsList = [];
         '<div class="unidx-actions">' +
           '<input type="datetime-local" id="custom-ts-' + escapeHtml(bootId) + '" value="' + defaultIso + '" style="flex:1;min-width:160px;">' +
           '<button type="button" class="btn-ghost" onclick="approveCustomUnindexed(\'' + escapeHtml(bootId) + '\')">Place Custom Time</button>' +
-          '<button type="button" class="btn-ghost" onclick="askGeminiForUnindexed(\'' + escapeHtml(bootId) + '\')">Ask Gemini AI</button>' +
-          '<button type="button" class="btn-ghost" onclick="discardUnindexedSession(\'' + escapeHtml(bootId) + '\')">Discard</button>' +
+          '<button type="button" class="btn-ghost" data-job-key="ai-' + escapeHtml(bootId) + '" onclick="runBtnJob(this,\'ai-' + escapeHtml(bootId) + '\',() => askGeminiForUnindexed(\'' + escapeHtml(bootId) + '\'),\'Asking AI…\',\'AI Replied\')">Ask Gemini AI</button>' +
+          '<button type="button" class="btn-ghost" data-job-key="dsc-' + escapeHtml(bootId) + '" onclick="runBtnJob(this,\'dsc-' + escapeHtml(bootId) + '\',() => discardUnindexedSession(\'' + escapeHtml(bootId) + '\'),\'Discarding…\',\'Discarded\')">Discard</button>' +
         '</div>' +
         '<div class="ota-meta" id="unidx-ai-' + escapeHtml(bootId) + '" style="margin-top:6px;"></div>' +
       '</div>';
     }).join('');
     const batchBtn = document.getElementById('btn-approve-high-acc');
     if (batchBtn){
-      if (highAccCount > 0){
+      if (window.syncBtnSpinners) window.syncBtnSpinners();
+      if (highAccCount > 0 && espPend === 0){
         batchBtn.style.display = '';
         batchBtn.textContent = 'Approve All ≥90% (' + highAccCount + ')';
       } else {

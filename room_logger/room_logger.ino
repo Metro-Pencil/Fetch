@@ -194,6 +194,7 @@ SemaphoreHandle_t wifiMutex;
 // Core 1 HTTP handlers so at most one TLS session allocates heap (~40-50 KB)
 // at a time.
 SemaphoreHandle_t tlsMutex;
+volatile bool cmdPollPriority = false; // pauses background queue drain so app commands execute immediately
 // Guards wifiNetworks (std::vector<WifiEntry>) against concurrent mutation on
 // Core 1 (/wifi handlers) and iteration on Core 0 (onNetworkConnected()).
 SemaphoreHandle_t wifiNetworksMutex;
@@ -219,7 +220,7 @@ const unsigned long STATUS_REPUBLISH_INTERVAL_MS = 45000;   // heartbeat re-publ
 const unsigned long DRAIN_INTERVAL_MS       = 3000;         // try to flush queued readings every 3s when online
 const unsigned long HIGH_POWER_SLEEP_MS       = 1800000UL;    // 30 min WiFi-off interval in High Power Saving
 const unsigned long HIGH_POWER_WAKE_WINDOW_MS = 60000UL;      // 60 s WiFi-on sync & web-UI window in High Power Saving
-const int           DRAIN_BATCH_SIZE        = 5;            // upload at most this many queued readings per attempt
+const int           DRAIN_BATCH_SIZE        = 10;           // upload at most this many queued readings per attempt (2x faster backlog drain)
 const unsigned long MIN_VALID_EPOCH         = 1600000000UL; // sanity floor for "is the system clock actually set" (RTC or NTP)
 const size_t MAX_QUEUE_BYTES = 250000; // <40% of 640 KB LittleFS so copy-on-write drain never fills flash       // ~500 KB safety cap (~15+ days at 1/min inside 640 KB LittleFS)
 // ---------------- Button timing (ms) ----------------
@@ -1798,8 +1799,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.24.4"
-#define FW_BUILD   26
+#define FW_VERSION "3.24.6"
+#define FW_BUILD   28
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -4343,7 +4344,7 @@ void pollAndHandleFirebaseCommand() {
   String url = "https://" + fbHost + "/cmd.json";
   if (fbAuth.length() > 0) url += "?auth=" + fbAuth;
 
-  if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(3000)) != pdTRUE) return;
+  if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(8000)) != pdTRUE) return;
   String body = "";
   int code = -1;
   {
@@ -4416,7 +4417,7 @@ void drainFirebaseCmdQueue() {
 
   for (int processed = 0; processed < 10; processed++) {
     if (otaInProgress || WiFi.status() != WL_CONNECTED) break;
-    if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(4000)) != pdTRUE) break;
+    if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(8000)) != pdTRUE) break;
     fbSseClose(); // free SSE heap before outbound TLS
     String body = "";
     int code = -1;
@@ -4552,7 +4553,7 @@ void drainQueue(int maxCount) {
   // Process up to maxCount entries FIRST without touching flash. If nothing
   // succeeds or gets dropped (e.g. Firebase unreachable), we exit with ZERO
   // LittleFS writes instead of rewriting the whole backlog every 3 seconds.
-  while (src.available() && uploaded < maxCount && !otaInProgress) {
+  while (src.available() && uploaded < maxCount && !otaInProgress && !cmdPollPriority) {
     String line = src.readStringUntil('\n');
     line.trim();
     if (line.length() == 0) continue;
@@ -6301,6 +6302,22 @@ String buildPowerSavingContentHtml() {
 // why Ledger sync was already pulled off core 1. pending.txt/pending.tmp are
 // now touched exclusively from this task (loop() no longer calls either
 // function), so -- unlike SESSION_LOG_FILE -- no mutex is needed for them.
+bool isIndexedQueueEmpty() {
+  if (!fsReady) return true;
+  bool empty = true;
+  if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+    if (LittleFS.exists(QUEUE_FILE)) {
+      File qf = LittleFS.open(QUEUE_FILE, "r");
+      if (qf) {
+        empty = (qf.size() == 0);
+        qf.close();
+      }
+    }
+    if (fsMutex != NULL) xSemaphoreGive(fsMutex);
+  }
+  return empty;
+}
+
 void sensorUploadTask(void* param) {
   bool firstReadDone                  = false;
   unsigned long lastReadUploadLocal   = 0;
@@ -6328,12 +6345,17 @@ void sensorUploadTask(void* param) {
       lastDrainAttemptLocal = now;
       if (uploadsAllowedNow() && WiFi.status() == WL_CONNECTED) {
         drainQueue(DRAIN_BATCH_SIZE);
-        if (hwEventsDirty) syncHwEventsToFirebase();
-      if (lossLedgerDirty) syncLossLedgerToFirebase();
-        if (unindexedDirty) {
+        if (cmdPollPriority) vTaskDelay(pdMS_TO_TICKS(350));
+        if (hwEventsDirty && !cmdPollPriority) syncHwEventsToFirebase();
+        if (cmdPollPriority) vTaskDelay(pdMS_TO_TICKS(350));
+        if (lossLedgerDirty && !cmdPollPriority) syncLossLedgerToFirebase();
+        if (cmdPollPriority) vTaskDelay(pdMS_TO_TICKS(350));
+        // Wait until /pending.txt (real indexed readings) is 100% drained before uploading /unindexed,
+        // so the dashboard solver always has complete backward & forward anchors before placing chunks.
+        if (unindexedDirty && !cmdPollPriority && isIndexedQueueEmpty()) {
           time_t epNow = time(nullptr);
           if ((unsigned long)epNow >= MIN_VALID_EPOCH) uploadUnindexedSessionsToFirebase((unsigned long)epNow);
-        } else if (isChaosAutoEligible()) {
+        } else if (!unindexedDirty && isChaosAutoEligible()) {
           time_t epNow = time(nullptr);
           if ((unsigned long)epNow >= MIN_VALID_EPOCH) runEspChaosTest((unsigned long)epNow, true);
         }
@@ -6406,16 +6428,20 @@ void wifiMaintenanceTask(void* param) {
     unsigned long now = millis();
     serviceTelemetryTick();
 
-    // Instant Firebase SSE stream on /cmd.json (fallback poll every 15s only if SSE is down)
+    // Instant Firebase SSE stream on /cmd.json (fast 4s fallback poll with priority yield if SSE is down during uploads)
     serviceFirebaseSse();
-    if (!fbSseConnected && WiFi.status() == WL_CONNECTED && (now - lastCmdPollMs >= 15000UL)) {
+    if (!fbSseConnected && WiFi.status() == WL_CONNECTED && (now - lastCmdPollMs >= 4000UL)) {
       lastCmdPollMs = now;
+      cmdPollPriority = true;
       pollAndHandleFirebaseCommand();
+      cmdPollPriority = false;
     }
-    // Periodically drain /cmdQueue.json (also drains immediately on boot & every WiFi reconnect)
-    if (WiFi.status() == WL_CONNECTED && (lastQueueDrainMs == 0 || (now - lastQueueDrainMs >= 60000UL))) {
+    // Periodically drain /cmdQueue.json every 15s with priority yield so queued app commands never starve
+    if (WiFi.status() == WL_CONNECTED && (lastQueueDrainMs == 0 || (now - lastQueueDrainMs >= 15000UL))) {
       lastQueueDrainMs = now;
+      cmdPollPriority = true;
       drainFirebaseCmdQueue();
+      cmdPollPriority = false;
     }
 
     // Handle async status publish / High Power Saving sleep handoff requested from Core 1.

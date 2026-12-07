@@ -541,8 +541,8 @@
 <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
 <link rel="preload" as="image" href="bg-backdrop.jpg">
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="base.css?v=3.24.4">
-<link rel="stylesheet" href="themes.css?v=3.24.4">
+<link rel="stylesheet" href="base.css?v=3.24.6">
+<link rel="stylesheet" href="themes.css?v=3.24.6">
 </head>
 <body>
 <!-- Apple Music-style animated halftone backdrop -->
@@ -598,7 +598,7 @@
     <div class="brand">
       <div class="led" id="fb-led"></div>
       <div>
-        <h1>Room Logger <span id="version-badge" style="font-size:10px;color:var(--muted-2);background:var(--panel-2);border:1px solid var(--border);border-radius:999px;padding:2px 7px;vertical-align:middle;margin-left:6px;">v3.24.4</span></h1>
+        <h1>Room Logger <span id="version-badge" style="font-size:10px;color:var(--muted-2);background:var(--panel-2);border:1px solid var(--border);border-radius:999px;padding:2px 7px;vertical-align:middle;margin-left:6px;">v3.24.6</span></h1>
         <div class="sub">esp32 · dht22 · firebase rtdb</div>
       </div>
     </div>
@@ -664,10 +664,10 @@
 
           <div class="cream-actions">
             <div class="cream-pill-group">
-              <button type="button" class="cream-pill-btn active-sub" onclick="fetchStatus(); fetchReadings();">Reload</button>
+              <button type="button" class="cream-pill-btn active-sub" data-job-key="reload-all" onclick="runBtnJob(this,'reload-all',() => Promise.all([fetchStatus(), fetchReadings()]),'Reloading…','Reloaded')">Reload</button>
               <button type="button" class="cream-pill-btn" onclick="confirmCloudReboot()">Reboot</button>
             </div>
-            <button type="button" class="cream-primary-btn" onclick="sendCloudCommand({ action: 'refreshStatus' }, 'Requesting live health refresh…', 'home-actions')">Refresh Live</button>
+            <button type="button" class="cream-primary-btn" data-job-key="refresh-live" onclick="runBtnJob(this,'refresh-live',() => sendCloudCommand({ action: 'refreshStatus' }, 'Requesting live health refresh…', 'home-actions'),'Refreshing…','Live Updated')">Refresh Live</button>
           </div>
 
           <div class="inline-cmd-slot" data-cmd-slot="home-actions"></div>
@@ -698,8 +698,8 @@
             <span class="ai-brief-badge" id="ai-brief-badge">Gemini 3.5 Flash-Lite</span>
           </span>
           <span class="ai-brief-actions">
-            <button type="button" class="btn-ghost" id="btn-ai-refresh" onclick="generateGeminiDailyBrief(true)">Refresh Brief</button>
-            <button type="button" class="btn-ghost" id="btn-ai-esp-sync" onclick="triggerEspRollupSync()" title="Ask ESP32 to compute &amp; push 48h + weekly/monthly rollup to Firebase">Sync on ESP32</button>
+            <button type="button" class="btn-ghost" id="btn-ai-refresh" data-job-key="ai-brief" onclick="runBtnJob(this,'ai-brief',() => generateGeminiDailyBrief(true),'Generating…','Brief Ready')">Refresh Brief</button>
+            <button type="button" class="btn-ghost" id="btn-ai-esp-sync" data-job-key="esp-rollup" onclick="runBtnJob(this,'esp-rollup',() => triggerEspRollupSync(),'Syncing ESP…','Synced')" title="Ask ESP32 to compute &amp; push 48h + weekly/monthly rollup to Firebase">Sync on ESP32</button>
             <button type="button" class="btn-ghost" id="btn-ai-saved" onclick="toggleSavedRollupDrawer()">Saved Data</button>
             <button type="button" class="btn-ghost" onclick="toggleGeminiKeyDrawer()">API Key</button>
           </span>
@@ -774,8 +774,8 @@
               <div class="card-detail-inner-pad">
                 <div id="air-intel-detail"></div>
                 <div class="controls-row" style="margin-top:10px;">
-                  <button type="button" class="btn-primary" id="btn-air-intel-compute" onclick="triggerAnalyticsCompute()">Compute on ESP32</button>
-                  <button type="button" class="btn-ghost" onclick="fetchCloudAnalytics()">Refresh Cloud</button>
+                  <button type="button" class="btn-primary" id="btn-air-intel-compute" data-job-key="esp-analytics" onclick="runBtnJob(this,'esp-analytics',() => triggerAnalyticsCompute(),'Computing…','Computed')">Compute on ESP32</button>
+                  <button type="button" class="btn-ghost" data-job-key="cloud-analytics" onclick="runBtnJob(this,'cloud-analytics',() => fetchCloudAnalytics(),'Refreshing…','Updated')">Refresh Cloud</button>
                 </div>
               </div>
             </div>
@@ -859,7 +859,7 @@
           </div>
 
           <div class="controls-row">
-            <button type="button" class="btn-ghost" onclick="fetchReadings()">Refresh now</button>
+            <button type="button" class="btn-ghost" data-job-key="fetch-readings" onclick="runBtnJob(this,'fetch-readings',() => fetchReadings(),'Refreshing…','Refreshed')">Refresh now</button>
             <button type="button" class="btn-ghost" onclick="resetView()">Reset zoom</button>
           </div>
         </div>
@@ -878,7 +878,7 @@
             <div class="card-detail-content">
               <div class="card-detail-inner-pad">
                 <div class="controls-row" style="margin-bottom:8px;">
-                  <button type="button" class="btn-ghost" onclick="fetchHwEvents()">Refresh Fault Log</button>
+                  <button type="button" class="btn-ghost" data-job-key="hw-events" onclick="runBtnJob(this,'hw-events',() => fetchHwEvents(),'Refreshing…','Log Updated')">Refresh Fault Log</button>
                   <button type="button" class="btn-primary" id="btn-dl-diag-json" onclick="downloadDetailedDiagnosticsJson()">Download Detailed JSON</button>
                 </div>
                 <div id="hw-events-list"></div>
@@ -902,9 +902,9 @@
             <div class="card-detail-content">
               <div class="card-detail-inner-pad">
                 <div class="controls-row" style="margin-bottom:10px;">
-                  <button type="button" class="btn-primary" id="btn-approve-high-acc" style="display:none;" onclick="approveAllHighAccuracyUnindexed(90)">Approve All ≥90%</button>
-                  <button type="button" class="btn-ghost" onclick="fetchUnindexedSessions()">Refresh Un-Indexed</button>
-                  <button type="button" class="btn-ghost" onclick="triggerEspUnindexedMatch()">Run Baseline on ESP32</button>
+                  <button type="button" class="btn-primary" id="btn-approve-high-acc" style="display:none;" data-job-key="approve-all-unidx" onclick="runBtnJob(this,'approve-all-unidx',() => approveAllHighAccuracyUnindexed(90),'Placing…','All Placed')">Approve All ≥90%</button>
+                  <button type="button" class="btn-ghost" data-job-key="refresh-unidx" onclick="runBtnJob(this,'refresh-unidx',() => fetchUnindexedSessions(),'Refreshing…','Refreshed')">Refresh Un-Indexed</button>
+                  <button type="button" class="btn-ghost" data-job-key="esp-unidx-match" onclick="runBtnJob(this,'esp-unidx-match',() => triggerEspUnindexedMatch(),'Running on ESP…','Baseline Updated')">Run Baseline on ESP32</button>
                 </div>
                 <div id="unindexed-list"></div>
               </div>
@@ -912,7 +912,7 @@
           </div>
         </div>
 
-        <!-- Chaos Lab: Cosmetic Fault Injection, Overlay Graphs & Algorithm Accuracy Meter (v3.24.4) -->
+        <!-- Chaos Lab: Cosmetic Fault Injection, Overlay Graphs & Algorithm Accuracy Meter (v3.24.6) -->
         <div class="card expandable-card" id="card-chaos-lab" onclick="toggleCardExpand(event, this)">
           <div class="card-head-toggle" style="margin-bottom:4px;">
             <h2>Chaos Lab · Fault Stress &amp; Accuracy</h2>
@@ -928,9 +928,9 @@
                 <div id="chaos-accuracy-meter" style="margin-bottom:10px;"></div>
 
                 <div class="controls-row" style="margin-bottom:8px;">
-                  <button type="button" class="btn-primary" onclick="triggerEspChaosTest()">Start Chaos Test on ESP32</button>
-                  <button type="button" class="btn-ghost" onclick="runBrowserChaosStressTest()">Run Instant Browser Stress Test</button>
-                  <button type="button" class="btn-ghost" onclick="fetchChaosLabRuns(true)">Refresh Runs</button>
+                  <button type="button" class="btn-primary" data-job-key="esp-chaos" onclick="runBtnJob(this,'esp-chaos',() => triggerEspChaosTest(),'Running on ESP…','Chaos Done')">Start Chaos Test on ESP32</button>
+                  <button type="button" class="btn-ghost" data-job-key="browser-chaos" onclick="runBtnJob(this,'browser-chaos',() => runBrowserChaosStressTest(),'Running…','Test Done')">Run Instant Browser Stress Test</button>
+                  <button type="button" class="btn-ghost" data-job-key="refresh-chaos" onclick="runBtnJob(this,'refresh-chaos',() => fetchChaosLabRuns(true),'Refreshing…','Refreshed')">Refresh Runs</button>
                 </div>
 
                 <div class="controls-row" style="margin-bottom:10px;align-items:center;">
@@ -1145,7 +1145,7 @@
           <div class="ota-meta" id="cloud-ota-status" style="margin-top:6px;"></div>
           <div class="controls-row">
             <button type="button" class="btn-primary" id="btn-cloud-ota" onclick="cloudFlashLatestOta()" disabled>Apply &amp; Flash Latest</button>
-            <button type="button" class="btn-ghost" onclick="fetchFirmwareInfo()">Check build</button>
+            <button type="button" class="btn-ghost" data-job-key="check-fw" onclick="runBtnJob(this,'check-fw',() => fetchFirmwareInfo(),'Checking…','Checked')">Check build</button>
           </div>
           <div class="inline-cmd-slot" data-cmd-slot="ota-control"></div>
 
@@ -1283,11 +1283,11 @@
           <div class="card-head-toggle" style="margin-bottom:4px;">
             <h2>App Theme &amp; Updates</h2>
             <div class="card-head-meta">
-              <span class="minimal-pill-hint">v3.24.4</span>
+              <span class="minimal-pill-hint">v3.24.6</span>
               <span class="expand-chevron" aria-hidden="true">&#9662;</span>
             </div>
           </div>
-          <div class="ota-meta" id="app-ver-meta">Running <b>v3.24.4</b> · checking GitHub for updates…</div>
+          <div class="ota-meta" id="app-ver-meta">Running <b>v3.24.6</b> · checking GitHub for updates…</div>
           <div class="card-detail-drawer">
             <div class="card-detail-content">
               <div class="card-detail-inner-pad">
@@ -1342,7 +1342,7 @@
     <!-- ==================== 4. SYSTEM (STORAGE, RAM & DIAGNOSTICS) ==================== -->
     <div id="view-system" class="tab-view" role="tabpanel">
       <div class="section-stack">
-        <!-- One-Click Repo Zip Deployer & Actions Monitor (v3.24.4) -->
+        <!-- One-Click Repo Zip Deployer & Actions Monitor (v3.24.6) -->
         <div class="card" id="card-repo-deploy">
           <div class="card-head-toggle" style="margin-bottom:4px;">
             <h2>One-Click Repo Deployer</h2>
@@ -1377,8 +1377,8 @@
           <div class="ota-meta" id="loss-ledger-meta">Tracks why data was missed (DHT22 fault, Low Power, RTC unset), whether ESP32 was still recording offline, what was recovered, and gaps possibly lost forever. Saved permanently to Firebase <code>/dataLossLedger</code>.</div>
 
           <div class="controls-row" style="margin:10px 0 8px;">
-            <button type="button" class="btn-primary" id="btn-audit-loss" onclick="auditAndSaveLossLedger(true)">Audit &amp; Save to Firebase</button>
-            <button type="button" class="btn-ghost" onclick="refreshLossLedger()">Refresh Ledger</button>
+            <button type="button" class="btn-primary" id="btn-audit-loss" data-job-key="audit-loss" onclick="runBtnJob(this,'audit-loss',() => auditAndSaveLossLedger(true),'Auditing…','Saved')">Audit &amp; Save to Firebase</button>
+            <button type="button" class="btn-ghost" data-job-key="refresh-loss" onclick="runBtnJob(this,'refresh-loss',() => refreshLossLedger(),'Refreshing…','Refreshed')">Refresh Ledger</button>
           </div>
 
           <div class="rollup-grid" id="loss-ledger-summary"></div>
@@ -1409,7 +1409,7 @@
 
           <div class="controls-row" style="margin:10px 0 8px;">
             <button type="button" class="btn-primary" id="btn-dl-full-fb" onclick="downloadFullFirebaseBackup()">Download Full Firebase (.json)</button>
-            <button type="button" class="btn-ghost" onclick="refreshCloudVault(true)">Refresh Vault</button>
+            <button type="button" class="btn-ghost" data-job-key="refresh-vault" onclick="runBtnJob(this,'refresh-vault',() => refreshCloudVault(true),'Refreshing…','Vault Updated')">Refresh Vault</button>
           </div>
 
           <div class="vault-cleanup-banner" id="vault-cleanup-banner" style="display:none;"></div>
@@ -1497,14 +1497,14 @@
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/hammer.js/2.0.8/hammer.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/chartjs-plugin-zoom/2.2.0/chartjs-plugin-zoom.min.js"></script>
-<script defer src="ui.js?v=3.24.4"></script>
-<script defer src="data.js?v=3.24.4"></script>
-<script defer src="cloud.js?v=3.24.4"></script>
-<script defer src="charts.js?v=3.24.4"></script>
-<script defer src="analytics.js?v=3.24.4"></script>
+<script defer src="ui.js?v=3.24.6"></script>
+<script defer src="data.js?v=3.24.6"></script>
+<script defer src="cloud.js?v=3.24.6"></script>
+<script defer src="charts.js?v=3.24.6"></script>
+<script defer src="analytics.js?v=3.24.6"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-<script defer src="recovery.js?v=3.24.4"></script>
-<script defer src="deploy.js?v=3.24.4"></script>
-<script defer src="chaos.js?v=3.24.4"></script>
+<script defer src="recovery.js?v=3.24.6"></script>
+<script defer src="deploy.js?v=3.24.6"></script>
+<script defer src="chaos.js?v=3.24.6"></script>
 </body>
 </html>

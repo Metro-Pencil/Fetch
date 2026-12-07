@@ -1,3 +1,12 @@
+## v3.24.6 — Priority App Commands During Uploads & Persistent Button Spinners (FW Build #28)
+- **App Commands Never Starve During Uploads (`room_logger.ino`)**: Added `cmdPollPriority` preemption so `drainQueue()` and background syncs immediately pause and hand over `tlsMutex` whenever `wifiMaintenanceTask` polls `/cmd.json` (now every **4s** when SSE is down, vs 15s) or `/cmdQueue.json` (every **15s**, vs 60s), with 8s TLS lock timeout.
+- **Persistent Spinning Wheels & Button Confirmations (`ui.js`, `base.css`, `index.html`, `recovery.js`)**: Every refresh, sync, audit, chaos, and recovery button now shows a smooth spinning wheel while running (persisting across tab switches and card re-renders) and flashes an inline `✓` confirmation (or `✕` error) right on the button when done.
+
+## v3.24.5 — Ordered Queue-Before-Unindexed Sync & Anchor Wait Guard (FW Build #27)
+- **Wait for Real Readings Before Uploading `/unindexed` (`room_logger.ino`)**: Gates `uploadUnindexedSessionsToFirebase()` on `isIndexedQueueEmpty()` so 100% of queued timestamped readings (`/pending.txt`) land in Firebase *before* un-indexed chunks appear in the dashboard.
+- **2× Faster Backlog Drain (`room_logger.ino`)**: Bumped `DRAIN_BATCH_SIZE` from `5` to `10` per cycle.
+- **Queue-Drain Warning & Auto-Refresh (`recovery.js`, `cloud.js`)**: Displays a live banner and pauses `Approve All ≥90%` whenever `status.storage.pendingCount > 0`, and automatically re-solves un-indexed placements once the queue hits `0`.
+
 ## v3.24.4 — Brownout-Loop Survival Shield, Nerfed Wi-Fi TX & Accurate Data Loss Ledger (FW Build #26)
 - **Brownout-Loop Survival Shield (`room_logger.ino`)**: Tracks consecutive `ESP_RST_BROWNOUT` resets in NVS (`cbrn`). On 2+ brownouts, skips Wi-Fi completely at boot (`WiFi.mode(WIFI_OFF)`), locks CPU to `80 MHz` (~30 mA draw), and immediately starts `sensorUploadTask` to record every reading to LittleFS offline. Gently probes Wi-Fi at `5 dBm` every 10–20 min to flush queued data without triggering boot-loops.
 - **Permanently Nerfed Wi-Fi TX & CPU Cap**: Caps `POWER_NORMAL` Wi-Fi TX power from `19.5 dBm` (`WIFI_PS_NONE`) down to `11 dBm` (`WIFI_PS_MIN_MODEM`), `POWER_LOW` to `8.5 dBm`, `POWER_MEDIUM`/`HIGH` to `7 dBm`, and brownout recovery to `5 dBm` (`WIFI_PS_MAX_MODEM`). Caps `ScopedCpuBoost` at `160 MHz` normally and `80 MHz` during brownout protection.

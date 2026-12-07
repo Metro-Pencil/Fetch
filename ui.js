@@ -1,4 +1,4 @@
-  const APP_VERSION = '3.24.4';
+  const APP_VERSION = '3.24.6';
   document.getElementById('version-badge').textContent = 'v' + APP_VERSION;
 
   const VIEW_ORDER = ['dashboard', 'graphs', 'controls', 'system'];
@@ -54,7 +54,89 @@
     showView(name, dir);
   }
 
-  function showView(name, slideDir){
+  
+// v3.24.6 Global persistent button spinner + inline confirmation (survives tab switches & re-renders)
+window._btnJobs = window._btnJobs || {};
+
+function applyBtnJobVisual(el, job){
+  if (!el || !job) return;
+  if (!el.dataset.origHtml) el.dataset.origHtml = el.innerHTML;
+  el.classList.remove('btn-busy', 'btn-ok-flash', 'btn-err-flash');
+  if (job.status === 'running'){
+    el.classList.add('btn-busy');
+    el.disabled = true;
+    el.innerHTML = '<span class="btn-spin"></span>' + (job.busyLabel || 'Working…');
+  } else if (job.status === 'ok'){
+    el.disabled = false;
+    el.classList.add('btn-ok-flash');
+    el.innerHTML = '✓ ' + (job.okLabel || 'Done');
+  } else if (job.status === 'err'){
+    el.disabled = false;
+    el.classList.add('btn-err-flash');
+    el.innerHTML = '✕ ' + (job.errLabel || 'Failed');
+  } else {
+    el.disabled = false;
+    if (el.dataset.origHtml) el.innerHTML = el.dataset.origHtml;
+  }
+}
+
+window.syncBtnSpinners = function syncBtnSpinners(){
+  const jobs = window._btnJobs || {};
+  document.querySelectorAll('button[data-job-key]').forEach(el => {
+    const key = el.getAttribute('data-job-key');
+    if (jobs[key]) applyBtnJobVisual(el, jobs[key]);
+  });
+};
+
+window.runBtnJob = async function runBtnJob(btn, key, fn, busyLabel, okLabel){
+  const jobs = window._btnJobs;
+  if (jobs[key] && jobs[key].status === 'running') return;
+  if (btn && !btn.getAttribute('data-job-key')) btn.setAttribute('data-job-key', key);
+  if (jobs[key] && jobs[key].timer) clearTimeout(jobs[key].timer);
+  const job = {
+    status: 'running',
+    busyLabel: busyLabel || 'Working…',
+    okLabel: okLabel || 'Done',
+    errLabel: 'Failed',
+    timer: null
+  };
+  jobs[key] = job;
+  window.syncBtnSpinners();
+  if (btn) applyBtnJobVisual(btn, job);
+  const startedAt = Date.now();
+  try {
+    const res = await Promise.resolve(fn());
+    // Ensure spinner is visible for at least 350ms so instant refreshes still confirm visually
+    const elapsed = Date.now() - startedAt;
+    if (elapsed < 350) await new Promise(r => setTimeout(r, 350 - elapsed));
+    job.status = 'ok';
+    if (typeof res === 'string' && res.trim()) job.okLabel = res.trim();
+    window.syncBtnSpinners();
+    if (btn) applyBtnJobVisual(btn, job);
+    job.timer = setTimeout(() => {
+      job.status = 'idle';
+      window.syncBtnSpinners();
+      if (btn) applyBtnJobVisual(btn, job);
+      delete jobs[key];
+    }, 2800);
+    return res;
+  } catch (e) {
+    job.status = 'err';
+    job.errLabel = (e && e.message) ? e.message.slice(0, 24) : 'Failed';
+    window.syncBtnSpinners();
+    if (btn) applyBtnJobVisual(btn, job);
+    job.timer = setTimeout(() => {
+      job.status = 'idle';
+      window.syncBtnSpinners();
+      if (btn) applyBtnJobVisual(btn, job);
+      delete jobs[key];
+    }, 3500);
+    throw e;
+  }
+};
+
+function showView(name, slideDir){
+  setTimeout(() => { if (window.syncBtnSpinners) window.syncBtnSpinners(); }, 0);
     if (!VIEW_ORDER.includes(name)) name = 'dashboard';
     const prev = currentViewName;
     currentViewName = name;

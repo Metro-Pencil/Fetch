@@ -1072,6 +1072,11 @@
     const appPct = st.otaSlotKb ? Math.min(100, Math.round((st.sketchKb / st.otaSlotKb) * 100)) : 0;
     const appFree = Math.max(0, (st.otaSlotKb || 0) - (st.sketchKb || 0));
     const fsTotal = st.fsTotalBytes || 0;
+    const prevPend = Number(window._espPendingQueueCount || 0);
+    window._espPendingQueueCount = Number(st.pendingCount || 0);
+    if (prevPend > 0 && window._espPendingQueueCount === 0 && typeof renderUnindexedRecoveryCard === 'function'){
+      setTimeout(() => { try { renderUnindexedRecoveryCard(); } catch(_){} }, 400);
+    }
     const fsUsed  = st.fsUsedBytes || 0;
     const fsPct   = fsTotal ? Math.min(100, Math.round((fsUsed / fsTotal) * 100)) : 0;
     const otherFs = Math.max(0, fsUsed - (st.pendingBytes || 0) - (st.wifiBytes || 0));
