@@ -1799,8 +1799,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.24.6"
-#define FW_BUILD   28
+#define FW_VERSION "3.24.8"
+#define FW_BUILD   30
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -2768,10 +2768,14 @@ static void initBootIdAndLastEpoch() {
   }
 }
 
+static unsigned long lastKnownGoodSavedEpoch = 0;
+
 static void persistLastKnownEpoch(unsigned long epoch) {
   if (epoch < MIN_VALID_EPOCH) return;
-  if (lastKnownGoodEpoch != 0 && (epoch - lastKnownGoodEpoch) < 300UL) return; // save at most every 5 min
-  lastKnownGoodEpoch = epoch;
+  // Always keep RAM copy fresh to the exact second so offline unindexed spools have a tight lower bound
+  if (epoch > lastKnownGoodEpoch) lastKnownGoodEpoch = epoch;
+  if (lastKnownGoodSavedEpoch != 0 && (epoch - lastKnownGoodSavedEpoch) < 120UL) return; // throttle flash wear to 2 min
+  lastKnownGoodSavedEpoch = epoch;
   if (!fsReady) return;
   if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
     File f = LittleFS.open(LAST_EPOCH_FILE, "w");
@@ -3148,6 +3152,7 @@ bool uploadUnindexedSessionsToFirebase(unsigned long nowEpoch) {
     unsigned long sessBootSeq = 0;
     unsigned long sessLastKnown = 0;
     unsigned long firstRelSec = 0;
+    unsigned long lastRelSec = 0;
     bool hasFirstRel = false;
     String ptsJson;
     ptsJson.reserve(11500);
@@ -3179,6 +3184,7 @@ bool uploadUnindexedSessionsToFirebase(unsigned long nowEpoch) {
                 break;
               }
               if (!hasFirstRel) { firstRelSec = rSec; hasFirstRel = true; }
+              if (rSec > lastRelSec) lastRelSec = rSec;
               if (lke >= MIN_VALID_EPOCH && lke > sessLastKnown) sessLastKnown = lke;
               if (ptsCount > 0) ptsJson += ",";
               ptsJson += "{\"relSec\":" + String(rSec) + ",\"t\":" + String(tv, 1) + ",\"h\":" + String(hv, 1) + "}";
@@ -3207,6 +3213,8 @@ bool uploadUnindexedSessionsToFirebase(unsigned long nowEpoch) {
     payload.reserve(ptsJson.length() + 280);
     payload = "{\"bootId\":\"" + sessBootId + "\",\"chunkKey\":\"" + nodeKey +
               "\",\"bootSeq\":" + String(sessBootSeq) +
+              ",\"flushIndex\":" + String(pass) +
+              ",\"bootDurationSec\":" + String(lastRelSec >= firstRelSec ? (lastRelSec - firstRelSec) : 0) +
               ",\"prevBootId\":\"" + sessPrevBoot +
               "\",\"lastKnownEpoch\":" + String(sessLastKnown) +
               ",\"uploadEpoch\":" + String(nowEpoch) +
@@ -3935,6 +3943,15 @@ void executeFirebaseCommand(const String& body, const String& fbHost, const Stri
     finishAck();
   } else if (action == "otaUrl") {
     String otaUrl = jsonExtractField(body, "url");
+    long targetBld = jsonExtractField(body, "targetBuild").toInt();
+    if (targetBld > 0 && targetBld <= FW_BUILD) {
+      cloudOtaState = "ok";
+      cloudOtaMsg = "Already on Build " + String(FW_BUILD) + " (target " + String(targetBld) + ") -- skipped duplicate OTA";
+      lastCmdStage = "completed";
+      lastCmdResult = cloudOtaMsg;
+      finishAck();
+      return;
+    }
     if (!otaUrl.startsWith("https://")) {
       cloudOtaState = "error";
       cloudOtaMsg = "Invalid OTA URL (must start with https://)";

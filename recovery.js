@@ -432,7 +432,14 @@ window.hwEventsList = [];
     })).filter(r => r.ep > 1600000000 && Number.isFinite(r.t) && Number.isFinite(r.h))
       .sort((a, b) => a.ep - b.ep);
 
-    const ordered = sessionsOrdered.slice().sort((a, b) => Number(a.bootSeq || 0) - Number(b.bootSeq || 0));
+    const ordered = sessionsOrdered.slice().sort((a, b) => {
+      const sa = Number(a.bootSeq || 0), sb = Number(b.bootSeq || 0);
+      if (sa > 0 && sb > 0 && sa !== sb) return sa - sb;
+      const fa = (a.flushIndex !== undefined && a.flushIndex >= 0) ? Number(a.flushIndex) : 1e9;
+      const fb = (b.flushIndex !== undefined && b.flushIndex >= 0) ? Number(b.flushIndex) : 1e9;
+      if (fa !== fb) return fa - fb;
+      return String(a.bootId || '').localeCompare(String(b.bootId || ''));
+    });
     const upperEnd = Math.max(...ordered.map(s => Number(s.uploadEpoch || 0))) || Math.floor(Date.now() / 1000);
     const validLower = ordered.map(s => Number(s.lastKnownEpoch || 0)).filter(x => x > 1600000000);
     const lowerStart = validLower.length ? Math.min(...validLower) : (upperEnd - 7 * 86400);
@@ -509,12 +516,14 @@ window.hwEventsList = [];
       let trailingSteps = 1;
       if (hasSeqs){
         const leftSeq = leftAnchor && leftAnchor.bootSeq > 0 ? leftAnchor.bootSeq : (seg[0].bootSeq - 1);
+        // Compress brownout-storm bootSeq jumps with sqrt/cap so 15 rapid brownout resets in 20s don't steal all outage slack
+        const softStep = (d) => Math.min(3.5, Math.max(1, 1 + Math.log2(Math.max(1, d))));
         for (let k = 0; k < seg.length; k++){
           const prevSeq = k === 0 ? leftSeq : seg[k - 1].bootSeq;
-          stepDeltas.push(Math.max(1, seg[k].bootSeq - prevSeq));
+          stepDeltas.push(softStep(Math.max(1, seg[k].bootSeq - prevSeq)));
         }
         trailingSteps = (rightAnchor && rightAnchor.bootSeq > 0)
-          ? Math.max(1, rightAnchor.bootSeq - seg[seg.length - 1].bootSeq)
+          ? softStep(Math.max(1, rightAnchor.bootSeq - seg[seg.length - 1].bootSeq))
           : 1;
       } else {
         stepDeltas = seg.map(() => 1);
@@ -815,6 +824,7 @@ window.hwEventsList = [];
           merged[bid] = {
             bootId: bid,
             bootSeq: Number(val.bootSeq || 0),
+            flushIndex: (val.flushIndex !== undefined && val.flushIndex !== null) ? Number(val.flushIndex) : -1,
             prevBootId: String(val.prevBootId || ''),
             nodeKeys: [nodeKey],
             lastKnownEpoch: Number(val.lastKnownEpoch || 0),
@@ -828,6 +838,7 @@ window.hwEventsList = [];
           if (Number(val.uploadEpoch || 0) > merged[bid].uploadEpoch) merged[bid].uploadEpoch = Number(val.uploadEpoch);
           if (Number(val.exactBootEpoch || 0) > 1600000000) merged[bid].exactBootEpoch = Number(val.exactBootEpoch);
           if (Number(val.bootSeq || 0) > merged[bid].bootSeq) merged[bid].bootSeq = Number(val.bootSeq);
+          if (val.flushIndex !== undefined && val.flushIndex !== null && (merged[bid].flushIndex < 0 || Number(val.flushIndex) < merged[bid].flushIndex)) merged[bid].flushIndex = Number(val.flushIndex);
           if (val.prevBootId && !merged[bid].prevBootId) merged[bid].prevBootId = String(val.prevBootId);
           merged[bid].points.push(...val.points);
         }
@@ -868,15 +879,32 @@ window.hwEventsList = [];
       window._unidxBaselineSig = baselineSig;
     }
     const chainMap = {};
-    const orderedBoots = keys.map(k => unindexedSessions[k]).filter(s => Number(s.bootSeq || 0) > 0).sort((a, b) => a.bootSeq - b.bootSeq);
+    const orderedBoots = keys.map(k => unindexedSessions[k])
+      .filter(s => Number(s.bootSeq || 0) > 0 || (s.flushIndex !== undefined && s.flushIndex >= 0))
+      .sort((a, b) => {
+        const sa = Number(a.bootSeq || 0), sb = Number(b.bootSeq || 0);
+        if (sa > 0 && sb > 0 && sa !== sb) return sa - sb;
+        return Number(a.flushIndex ?? 1e9) - Number(b.flushIndex ?? 1e9);
+      });
     if (orderedBoots.length >= 2){
-      const byWindow = {};
+      // Cluster sessions belonging to the same outage window (by uploadEpoch proximity <= 2h or overlapping [lastKnown, upload])
+      const clusters = [];
       for (const s of orderedBoots){
-        const wk = String(s.lastKnownEpoch || 0) + '_' + Math.round((s.uploadEpoch || 0) / 3600);
-        if (!byWindow[wk]) byWindow[wk] = [];
-        byWindow[wk].push(s);
+        const up = Number(s.uploadEpoch || 0);
+        const lk = Number(s.lastKnownEpoch || 0);
+        let placed = false;
+        for (const cl of clusters){
+          const refUp = Number(cl[cl.length - 1].uploadEpoch || 0);
+          const refLk = Number(cl[0].lastKnownEpoch || 0);
+          if ((up > 0 && refUp > 0 && Math.abs(up - refUp) <= 7200) || (lk > 1600000000 && refLk > 1600000000 && Math.abs(lk - refLk) <= 1800)){
+            cl.push(s);
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) clusters.push([s]);
       }
-      for (const grp of Object.values(byWindow)){
+      for (const grp of clusters){
         if (grp.length >= 2){
           const solved = solveAnchoredBootSeqChain(grp, validReadings, window.hwEventsList || []) || solveUnindexedChain(grp, validReadings);
           if (solved) Object.assign(chainMap, solved);
@@ -884,8 +912,12 @@ window.hwEventsList = [];
       }
     }
 
-    // Sort display order chronologically by bootSeq so the user sees the outage in order
-    const sortedKeys = keys.slice().sort((a, b) => Number(unindexedSessions[a].bootSeq || 0) - Number(unindexedSessions[b].bootSeq || 0));
+    // Sort display order chronologically by bootSeq / flushIndex so the user sees the outage in true order
+    const sortedKeys = keys.slice().sort((a, b) => {
+      const sa = Number(unindexedSessions[a].bootSeq || 0), sb = Number(unindexedSessions[b].bootSeq || 0);
+      if (sa > 0 && sb > 0 && sa !== sb) return sa - sb;
+      return Number(unindexedSessions[a].flushIndex ?? 1e9) - Number(unindexedSessions[b].flushIndex ?? 1e9);
+    });
     let highAccCount = 0;
 
     const espPend = Number(window._espPendingQueueCount || 0);
@@ -899,13 +931,25 @@ window.hwEventsList = [];
       const pts = s.points || [];
       const spanMin = pts.length >= 2 ? Math.max(1, Math.round((pts[pts.length - 1].relSec - pts[0].relSec) / 60)) : 1;
       let basePreds = solveUnindexedSession(s, validReadings);
-      const pool = [];
-      if (chainMap[bootId]) pool.push(chainMap[bootId]);
-      for (const p of basePreds) pool.push(p);
-      // Sort by real accuracyPct descending (exact RTC/NTP lock always wins at 100%)
-      pool.sort((a, b) => (Number(b.accuracyPct ?? b.confidencePct ?? 0) - Number(a.accuracyPct ?? a.confidencePct ?? 0)) || (Number(b.exactSameBoot ? 1 : 0) - Number(a.exactSameBoot ? 1 : 0)));
+      const chainPred = chainMap[bootId] || null;
       const preds = [];
-      for (const c of pool){
+      // Hard rule: when a session is solved as part of an ordered non-overlapping bootSeq chain,
+      // the chain placement is ALWAYS #1 — single-boot guesses can NEVER override it or break chronology.
+      if (chainPred){
+        preds.push(chainPred);
+      }
+      const sortedBase = basePreds.slice().sort((a, b) =>
+        (Number(b.exactSameBoot ? 1 : 0) - Number(a.exactSameBoot ? 1 : 0)) ||
+        (Number(b.accuracyPct ?? b.confidencePct ?? 0) - Number(a.accuracyPct ?? a.confidencePct ?? 0))
+      );
+      for (const c of sortedBase){
+        // If chain exists, never promote a single-boot candidate that overlaps another chain boot's slot
+        if (chainPred){
+          const overlapsSibling = Object.entries(chainMap).some(([obid, op]) =>
+            obid !== bootId && c.startEpoch < op.endEpoch && c.endEpoch > op.startEpoch
+          );
+          if (overlapsSibling) continue;
+        }
         if (preds.every(p => Math.abs(p.startEpoch - c.startEpoch) >= 90)){
           preds.push(c);
           if (preds.length >= 3) break;
@@ -968,6 +1012,18 @@ window.hwEventsList = [];
     if (!pts.length) return false;
     const firstRel = pts[0].relSec;
     const lastRel = pts[pts.length - 1].relSec;
+    const proposedStart = Math.round(Number(startEpochSec));
+    const proposedEnd = Math.round(proposedStart + Math.max(0, lastRel - firstRel));
+    if (!silent && typeof getValidSorted === 'function'){
+      const existing = getValidSorted();
+      const hits = existing.filter(r => {
+        const ep = Math.round(r.epochMs / 1000);
+        return ep >= proposedStart && ep <= proposedEnd;
+      });
+      if (hits.length >= 2){
+        if (!confirm('Warning: This placement overlaps ' + hits.length + ' existing reading(s) in Firebase (' + new Date(proposedStart * 1000).toLocaleTimeString() + ' – ' + new Date(proposedEnd * 1000).toLocaleTimeString() + '). Place anyway?')) return false;
+      }
+    }
     try {
       for (let i = 0; i < pts.length; i += 250){
         const chunk = pts.slice(i, i + 250);
@@ -1027,7 +1083,7 @@ window.hwEventsList = [];
     const targets = Object.keys(unindexedSessions || {}).filter(bid => {
       const preds = unindexedPredictions[bid] || [];
       return preds.length && Number(preds[0].accuracyPct ?? preds[0].confidencePct ?? 0) >= thresh;
-    });
+    }).sort((a, b) => Number(unindexedSessions[a].bootSeq || 0) - Number(unindexedSessions[b].bootSeq || 0));
     if (!targets.length){
       showToast('No sessions meet the ≥' + thresh + '% accuracy threshold');
       return;

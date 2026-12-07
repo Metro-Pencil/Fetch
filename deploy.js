@@ -144,6 +144,7 @@
       actionHtml = '<span class="status-pill ' + cls + '">' + escapeHtml(stTxt) + '</span> ' +
         (r.name ? ('<b>' + escapeHtml(r.name) + '</b> ') : '') +
         (r.html_url ? ('<a href="' + escapeHtml(r.html_url) + '" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:underline;">Open Action</a>') : '') +
+        (job.otaAutoQueued ? ' <span class="status-pill ok">OTA QUEUED FOR ESP32</span>' : '') +
         (r.errorDetail ? ('<div class="hw-ev-cause" style="color:var(--err,#f87171);margin-top:4px;">' + escapeHtml(r.errorDetail) + '</div>') : '');
     } else if (job.inoChanged === false && job.stage === 'done'){
       actionHtml = '<span class="status-pill ok">SKIPPED</span> <span class="minimal-pill-hint">No firmware change — ESP32 build not triggered (GitHub Pages updates automatically)</span>';
@@ -206,6 +207,32 @@
           conclusion: match.conclusion, html_url: match.html_url,
           head_sha: match.head_sha, errorDetail
         };
+        if (match.status === 'completed' && match.conclusion === 'success' && job.inoChanged === true && !job.otaAutoQueued){
+          const host = (typeof getHost === 'function') ? getHost() : '';
+          if (host && typeof appendAuthParam === 'function'){
+            const shortSha = (job.commitSha || '').slice(0, 7) || String(Date.now());
+            const cmdId = 'auto_ota_pwa_' + shortSha;
+            const rawUrl = 'https://raw.githubusercontent.com/' + job.repo + '/' + (job.branch || 'main') + '/firmware/latest.bin';
+            let targetBuild = 0;
+            try {
+              const vr = await fetch('https://raw.githubusercontent.com/' + job.repo + '/' + (job.branch || 'main') + '/firmware/version.json?_=' + Date.now(), { cache: 'no-store' });
+              if (vr.ok){ const vj = await vr.json(); targetBuild = Number(vj.build || 0); }
+            } catch(e){}
+            const otaPayload = { id: cmdId, action: 'otaUrl', url: rawUrl, targetBuild, version: job.version || '', source: 'pwa_auto_ota', ts: Date.now() };
+            fetch(appendAuthParam('https://' + host + '/cmdQueue/' + encodeURIComponent(cmdId) + '.json'), {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(otaPayload)
+            }).then(r => {
+              if (r.ok){
+                job.otaAutoQueued = true;
+                saveJob(job);
+                renderDeployStatus(job);
+                if (typeof showToast === 'function') showToast('Build succeeded — OTA auto-queued to ESP32!');
+              }
+            }).catch(() => {});
+          }
+        }
         job.updatedAt = Date.now();
         saveJob(job);
         renderDeployStatus(job);

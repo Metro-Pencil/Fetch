@@ -140,3 +140,57 @@ jobs:
             git commit -m "OTA firmware build ${SHORT_SHA}"
             git push origin "HEAD:${GITHUB_REF_NAME}" || (git pull --rebase -X theirs origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}")
           fi
+
+      - name: Queue Auto-OTA to ESP32 via Firebase (/cmdQueue)
+        if: success()
+        env:
+          SECRETS_H: ${{ secrets.SECRETS_H }}
+          FIREBASE_HOST_SECRET: ${{ secrets.FIREBASE_HOST }}
+          FIREBASE_AUTH_SECRET: ${{ secrets.FIREBASE_AUTH }}
+        run: |
+          if [ ! -s firmware/latest.bin ]; then
+            echo "firmware/latest.bin missing or empty; skipping auto-OTA queue."
+            exit 0
+          fi
+
+          # Resolve Firebase host/auth from explicit secrets or parse FIREBASE_HOST_DEFAULT / FIREBASE_AUTH_DEFAULT from SECRETS_H
+          FB_HOST="${FIREBASE_HOST_SECRET}"
+          FB_AUTH="${FIREBASE_AUTH_SECRET}"
+          if [ -z "$FB_HOST" ] && [ -n "$SECRETS_H" ]; then
+            FB_HOST=$(printf '%s\n' "$SECRETS_H" | grep -m1 'FIREBASE_HOST_DEFAULT' | sed -E 's/.*"([^"]*)".*/\1/')
+          fi
+          if [ -z "$FB_AUTH" ] && [ -n "$SECRETS_H" ]; then
+            FB_AUTH=$(printf '%s\n' "$SECRETS_H" | grep -m1 'FIREBASE_AUTH_DEFAULT' | sed -E 's/.*"([^"]*)".*/\1/')
+          fi
+          FB_HOST=$(printf '%s' "$FB_HOST" | sed -E 's#^https?://##; s#/+$##')
+
+          if [ -z "$FB_HOST" ] || echo "$FB_HOST" | grep -qiE 'your-project|example|placeholder'; then
+            echo "No live Firebase host found in secrets (set FIREBASE_HOST secret or FIREBASE_HOST_DEFAULT in SECRETS_H); skipping CI auto-OTA queue."
+            exit 0
+          fi
+
+          SHORT_SHA="${GITHUB_SHA::7}"
+          FW_VER=$(grep -m1 '#define FW_VERSION' room_logger/room_logger.ino | sed -E 's/.*"([^"]+)".*/\1/')
+          FW_BLD=$(grep -m1 '#define FW_BUILD' room_logger/room_logger.ino | awk '{print $3}')
+          FW_VER="${FW_VER:-unknown}"
+          FW_BLD="${FW_BLD:-0}"
+          CMD_ID="auto_ota_${FW_BLD}_${SHORT_SHA}"
+          RAW_URL="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/firmware/latest.bin"
+          NOW_MS=$(( $(date +%s) * 1000 ))
+
+          PAYLOAD=$(printf '{"id":"%s","action":"otaUrl","url":"%s","targetBuild":%s,"version":"%s","source":"github_actions","ts":%s}' \
+            "$CMD_ID" "$RAW_URL" "$FW_BLD" "$FW_VER" "$NOW_MS")
+
+          TARGET_URL="https://${FB_HOST}/cmdQueue/${CMD_ID}.json"
+          if [ -n "$FB_AUTH" ]; then
+            TARGET_URL="${TARGET_URL}?auth=${FB_AUTH}"
+          fi
+
+          HTTP_CODE=$(curl -sS -o /tmp/ota_fb_resp.txt -w "%{http_code}" -X PUT \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" "$TARGET_URL" || echo "000")
+          if [ "$HTTP_CODE" = "200" ]; then
+            echo "Queued auto-OTA (${CMD_ID}) to Firebase /cmdQueue for ESP32 (applies immediately if online, or automatically on reconnect)."
+          else
+            echo "::warning::Auto-OTA queue to Firebase returned HTTP ${HTTP_CODE}: $(cat /tmp/ota_fb_resp.txt 2>/dev/null)"
+          fi
