@@ -245,13 +245,13 @@ static String buildBatteryStatusJson() {
   } else if (p.valid) {
     state = "battery";
   }
-  String j = "{"v":" + String(p.battV, 2) +
-             ","pct":" + String(p.battPct, 1) +
-             ","wallV":" + String(p.wallV, 2) +
-             ","wallOn":" + String(p.wallOn ? "true" : "false") +
-             ","state":"" + String(state) +
-             "","packMah":" + String(BATT_PACK_MAH) +
-             ","valid":" + String(p.valid ? "true" : "false") + "}";
+  String j = "{\"v\":" + String(p.battV, 2) +
+             ",\"pct\":" + String(p.battPct, 1) +
+             ",\"wallV\":" + String(p.wallV, 2) +
+             ",\"wallOn\":" + String(p.wallOn ? "true" : "false") +
+             ",\"state\":\"" + String(state) +
+             "\",\"packMah\":" + String(BATT_PACK_MAH) +
+             ",\"valid\":" + String(p.valid ? "true" : "false") + "}";
   return j;
 }
 
