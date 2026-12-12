@@ -172,6 +172,89 @@ const char* WIFI_CONFIG_TMP_FILE = "/wifi_networks.tmp";
 #define RTC_SDA_PIN 21
 #define RTC_SCL_PIN 22
 
+// Battery & 5V wall-adapter ADC1 sense pins (100k + 100k 1:1 voltage dividers + 100nF caps).
+// GPIO 34 and 35 are input-only ADC1 channels so they remain accurate while WiFi is active.
+#define BATT_ADC_PIN        34
+#define WALL_ADC_PIN        35
+#define BATT_DIVIDER_RATIO  2.0f   // 100k + 100k -> V_actual = V_pin * 2.0
+#define WALL_DIVIDER_RATIO  2.0f   // 100k + 100k -> V_actual = V_pin * 2.0
+#define WALL_PRESENT_V      3.50f  // >= 3.50V at 5V rail means USB/wall power is connected
+#define BATT_PACK_MAH       3600   // 3 x 1200 mAh 1S3P Li-ion parallel pack
+
+struct PowerSample {
+  float battV;
+  float battPct;
+  float wallV;
+  bool wallOn;
+  bool valid;
+};
+
+static float readAdcPinVolts(uint8_t pin, float ratio) {
+  const int N = 16;
+  uint32_t samples[N];
+  for (int i = 0; i < N; i++) {
+    samples[i] = analogReadMilliVolts(pin);
+    delayMicroseconds(250);
+  }
+  // Insertion sort to discard 2 lowest and 2 highest outliers
+  for (int i = 1; i < N; i++) {
+    uint32_t key = samples[i];
+    int j = i - 1;
+    while (j >= 0 && samples[j] > key) {
+      samples[j + 1] = samples[j];
+      j--;
+    }
+    samples[j + 1] = key;
+  }
+  uint32_t sum = 0;
+  for (int i = 2; i < N - 2; i++) sum += samples[i];
+  float avgMv = (float)sum / (float)(N - 4);
+  return (avgMv / 1000.0f) * ratio;
+}
+
+static float battVoltsToPct(float v) {
+  static const float kVolts[] = { 4.20f, 4.10f, 4.00f, 3.90f, 3.85f, 3.80f, 3.75f, 3.70f, 3.65f, 3.55f, 3.30f };
+  static const float kPcts[]  = { 100.0f, 90.0f, 80.0f, 70.0f, 60.0f, 50.0f, 40.0f, 30.0f, 20.0f, 10.0f, 0.0f };
+  const int count = sizeof(kVolts) / sizeof(kVolts[0]);
+  if (v >= kVolts[0]) return 100.0f;
+  if (v <= kVolts[count - 1]) return 0.0f;
+  for (int i = 0; i < count - 1; i++) {
+    if (v <= kVolts[i] && v >= kVolts[i + 1]) {
+      float t = (v - kVolts[i + 1]) / (kVolts[i] - kVolts[i + 1]);
+      return kPcts[i + 1] + t * (kPcts[i] - kPcts[i + 1]);
+    }
+  }
+  return 0.0f;
+}
+
+static PowerSample samplePowerRails() {
+  PowerSample s;
+  s.battV   = readAdcPinVolts(BATT_ADC_PIN, BATT_DIVIDER_RATIO);
+  s.wallV   = readAdcPinVolts(WALL_ADC_PIN, WALL_DIVIDER_RATIO);
+  s.wallOn  = (s.wallV >= WALL_PRESENT_V);
+  s.valid   = (s.battV >= 0.50f && s.battV <= 5.50f);
+  s.battPct = s.valid ? battVoltsToPct(s.battV) : 0.0f;
+  return s;
+}
+
+static String buildBatteryStatusJson() {
+  PowerSample p = samplePowerRails();
+  const char* state = "unwired";
+  if (p.wallOn) {
+    state = (p.valid && p.battV >= 4.16f) ? "full" : "charging";
+  } else if (p.valid) {
+    state = "battery";
+  }
+  String j = "{"v":" + String(p.battV, 2) +
+             ","pct":" + String(p.battPct, 1) +
+             ","wallV":" + String(p.wallV, 2) +
+             ","wallOn":" + String(p.wallOn ? "true" : "false") +
+             ","state":"" + String(state) +
+             "","packMah":" + String(BATT_PACK_MAH) +
+             ","valid":" + String(p.valid ? "true" : "false") + "}";
+  return j;
+}
+
 DHT dht(DHTPIN, DHTTYPE);
 WebServer server(80);
 WiFiMulti wifiMulti;
@@ -264,8 +347,7 @@ const char* wifiPage = R"rawliteral(
   <a href='/credentials'>Dashboard login</a> &middot;
   <a href='/power-saving'>Power saving</a> &middot;
   <a href='/update'>OTA update</a> &middot;
-  <a href='/health'>Device health</a> &middot;
-  <a href='/telemetry'>Telemetry</a>
+  <a href='/health'>Device health</a>
 </nav>
 <h2>WiFi Networks</h2>
 <div id='conn-status' class='conn-box'>Checking connection...</div>
@@ -557,8 +639,7 @@ const char* credentialsPage = R"rawliteral(
   <a href='/firebase'>Firebase</a> &middot;
   <a href='/power-saving'>Power saving</a> &middot;
   <a href='/update'>OTA update</a> &middot;
-  <a href='/health'>Device health</a> &middot;
-  <a href='/telemetry'>Telemetry</a>
+  <a href='/health'>Device health</a>
 </nav>
 <h2>Dashboard Login</h2>
 <p>This is the username/password for every protected page here, including this one.</p>
@@ -662,8 +743,7 @@ const char* firebasePage = R"rawliteral(
   <a href='/credentials'>Dashboard login</a> &middot;
   <a href='/power-saving'>Power saving</a> &middot;
   <a href='/update'>OTA update</a> &middot;
-  <a href='/health'>Device health</a> &middot;
-  <a href='/telemetry'>Telemetry</a>
+  <a href='/health'>Device health</a>
 </nav>
 <h2>Firebase Realtime Database</h2>
 <p>Current auth token: <code>%MASKED_FB_AUTH%</code></p>
@@ -768,8 +848,7 @@ const char* powerSavingPage = R"rawliteral(
   <a href='/firebase'>Firebase</a> &middot;
   <a href='/credentials'>Dashboard login</a> &middot;
   <a href='/update'>OTA update</a> &middot;
-  <a href='/health'>Device health</a> &middot;
-  <a href='/telemetry'>Telemetry</a>
+  <a href='/health'>Device health</a>
 </nav>
 <h2>Power Saving</h2>
 %CONTENT%
@@ -850,8 +929,7 @@ const char* healthPage = R"rawliteral(<!DOCTYPE html>
   <a href='/firebase'>Firebase</a> &middot;
   <a href='/credentials'>Dashboard login</a> &middot;
   <a href='/power-saving'>Power saving</a> &middot;
-  <a href='/update'>OTA update</a> &middot;
-  <a href='/telemetry'>Telemetry</a>
+  <a href='/update'>OTA update</a>
 </nav>
 <h2>Device Health</h2>
 <div class='subtitle' id='pageSubtitle'>Refreshes automatically every few seconds.</div>
@@ -1002,135 +1080,6 @@ setInterval(refreshHealth, 5000);
 // credentials being sniffable on plain HTTP -- that needs a server-side TLS
 // cert, which this sketch doesn't have and can't safely generate on its own.
 // It only blunts brute-forcing the password.
-const char* telemetryPage = R"rawliteral(<!DOCTYPE html>
-<html><head>
-<meta charset='utf-8'>
-<meta name='viewport' content='width=device-width,initial-scale=1'>
-<title>Battery &amp; WiFi Telemetry</title>
-<style>
-  body { font-family: -apple-system, sans-serif; max-width: 520px; margin: 28px auto; padding: 0 16px; color: #222; }
-  nav { font-size: 14px; margin-bottom: 18px; }
-  nav a { color: #0b5ed7; text-decoration: none; }
-  nav a:hover { text-decoration: underline; }
-  h2 { margin: 0 0 6px; }
-  .subtitle { font-size: 13px; color: #666; margin-bottom: 18px; }
-  .card { border: 1px solid #ddd; border-radius: 8px; padding: 14px; margin-bottom: 14px; }
-  .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid #f0f0f0; font-size: 14px; }
-  .row:last-child { border-bottom: none; }
-  .badge { font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 999px; }
-  .badge-ok { background: #e6f4ea; color: #137333; }
-  .badge-warn { background: #fef7e0; color: #b06000; }
-  label { display: block; font-size: 13px; color: #444; margin: 10px 0 4px; }
-  input[type=number] { width: 140px; padding: 7px 10px; font-size: 14px; border: 1px solid #ccc; border-radius: 6px; }
-  .btns { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
-  button { padding: 8px 14px; font-size: 13px; font-weight: 600; border-radius: 6px; border: 1px solid #ccc; background: #f8f9fa; cursor: pointer; }
-  button.primary { background: #0b5ed7; color: #fff; border-color: #0b5ed7; }
-  #msg { margin-top: 10px; font-size: 13px; color: #137333; min-height: 18px; }
-  .back-link { display: inline-block; margin-top: 12px; font-size: 14px; color: #0b5ed7; text-decoration: none; }
-</style>
-</head><body>
-<nav>
-  <a href='/wifi'>WiFi networks</a> &middot;
-  <a href='/firebase'>Firebase</a> &middot;
-  <a href='/credentials'>Dashboard login</a> &middot;
-  <a href='/power-saving'>Power saving</a> &middot;
-  <a href='/update'>OTA update</a> &middot;
-  <a href='/health'>Device health</a> &middot;
-  <a href='/telemetry'>Telemetry</a>
-</nav>
-<h2>Battery &amp; WiFi Telemetry</h2>
-<div class='subtitle' id='sub'>Persisted to NVS across power modes and brownouts.</div>
-
-<div class='card'>
-  <div class='row'><strong>Battery Run Tracking</strong><span class='badge' id='b-badge'>...</span></div>
-  <div class='row'><span>Start Voltage</span><strong id='b-volt'>—</strong></div>
-  <div class='row'><span>Tracked Uptime</span><strong id='b-up'>—</strong></div>
-  <div class='row'><span>Current Boot Uptime</span><strong id='b-bootup'>—</strong></div>
-  <div class='row'><span>Modes (N / L / M / H)</span><strong id='b-modes'>—</strong></div>
-  <div class='row'><span>Boots / Crashes</span><strong id='b-boots'>—</strong></div>
-  <label for='voltInput'>Measured start battery voltage (V, e.g. 4.18)</label>
-  <input type='number' id='voltInput' min='2.5' max='4.5' step='0.01' placeholder='4.20'>
-  <div class='btns'>
-    <button class='primary' id='b-toggle' onclick='toggleBatt()'>Toggle Battery</button>
-    <button onclick='saveVolt()'>Save Voltage</button>
-    <button onclick='resetBatt()'>Reset Battery Run</button>
-  </div>
-</div>
-
-<div class='card'>
-  <div class='row'><strong>WiFi Duration Tracking</strong><span class='badge' id='w-badge'>...</span></div>
-  <div class='row'><span>WiFi Connected</span><strong id='w-conn'>—</strong></div>
-  <div class='row'><span>WiFi Disconnected</span><strong id='w-disc'>—</strong></div>
-  <div class='row'><span>Reconnects / Avg Join</span><strong id='w-join'>—</strong></div>
-  <div class='btns'>
-    <button class='primary' id='w-toggle' onclick='toggleWifi()'>Toggle WiFi</button>
-    <button onclick='resetWifi()'>Reset WiFi Stats</button>
-  </div>
-</div>
-
-<div id='msg'></div>
-<a class='back-link' href='/'>&larr; Back</a>
-
-<script>
-var st = {};
-function fmt(s){
-  s = Math.max(0, Math.floor(s || 0));
-  var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
-  return h > 0 ? (h + 'h ' + m + 'm') : (m > 0 ? (m + 'm ' + r + 's') : (r + 's'));
-}
-function load(){
-  fetch('/telemetry-data').then(r => r.json()).then(d => {
-    st = d;
-    var bOn = !!d.battEnabled, wOn = !!d.wifiEnabled;
-    document.getElementById('b-badge').textContent = bOn ? 'ON' : 'Paused';
-    document.getElementById('b-badge').className = 'badge ' + (bOn ? 'badge-ok' : 'badge-warn');
-    document.getElementById('b-toggle').textContent = bOn ? 'Pause Battery (Charging)' : 'Start Battery Tracking';
-    document.getElementById('b-volt').textContent = d.startVolts > 0 ? (d.startVolts.toFixed(2) + ' V') : 'Not set (assumes 4.20 V)';
-    if (d.startVolts > 0 && document.activeElement !== document.getElementById('voltInput')) {
-      document.getElementById('voltInput').value = d.startVolts.toFixed(2);
-    }
-    document.getElementById('b-up').textContent = fmt(d.sessionUptimeSec);
-    document.getElementById('b-bootup').textContent = fmt(d.bootUptimeSec);
-    document.getElementById('b-modes').textContent = fmt(d.normalSec)+' / '+fmt(d.lowSec)+' / '+fmt(d.mediumSec)+' / '+fmt(d.highSec);
-    document.getElementById('b-boots').textContent = (d.bootCount||0)+' / '+(d.crashCount||0)+' ('+(d.lastReset||'-')+')';
-
-    document.getElementById('w-badge').textContent = wOn ? 'ON' : 'Paused';
-    document.getElementById('w-badge').className = 'badge ' + (wOn ? 'badge-ok' : 'badge-warn');
-    document.getElementById('w-toggle').textContent = wOn ? 'Pause WiFi Tracking' : 'Start WiFi Tracking';
-    document.getElementById('w-conn').textContent = fmt(d.wifiConnSec);
-    document.getElementById('w-disc').textContent = fmt(d.wifiDiscSec);
-    document.getElementById('w-join').textContent = (d.wifiReconnects||0) + ' joins / ' + (d.avgWifiConnMs ? ((d.avgWifiConnMs/1000).toFixed(1)+'s') : '—');
-  });
-}
-function postAct(params){
-  fetch('/telemetry', { method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body: new URLSearchParams(params) })
-    .then(r => r.text()).then(t => { document.getElementById('msg').textContent = t; load(); });
-}
-function toggleBatt(){
-  var v = document.getElementById('voltInput').value.trim();
-  postAct({ action: 'setBattery', enabled: st.battEnabled ? '0' : '1', startVolts: v });
-}
-function saveVolt(){
-  var v = document.getElementById('voltInput').value.trim();
-  postAct({ action: 'setVoltage', startVolts: v });
-}
-function resetBatt(){
-  if (!confirm('Reset battery run stats?')) return;
-  var v = document.getElementById('voltInput').value.trim();
-  postAct({ action: 'resetBattery', startVolts: v });
-}
-function toggleWifi(){
-  postAct({ action: 'setWifi', enabled: st.wifiEnabled ? '0' : '1' });
-}
-function resetWifi(){
-  if (!confirm('Reset WiFi tracking stats?')) return;
-  postAct({ action: 'resetWifi' });
-}
-load();
-setInterval(load, 5000);
-</script>
-</body></html>)rawliteral";
-
 const char* updatePage = R"rawliteral(
 <!DOCTYPE html><html><head><meta charset='utf-8'>
 <meta name='viewport' content='width=device-width, initial-scale=1'>
@@ -1156,8 +1105,7 @@ const char* updatePage = R"rawliteral(
   <a href='/firebase'>Firebase</a> &middot;
   <a href='/credentials'>Dashboard login</a> &middot;
   <a href='/power-saving'>Power saving</a> &middot;
-  <a href='/health'>Device health</a> &middot;
-  <a href='/telemetry'>Telemetry</a>
+  <a href='/health'>Device health</a>
 </nav>
 <h2>OTA Firmware Update</h2>
 <p><small>Available OTA slot: <b>%OTA_SLOT_KB% KB</b> (use custom 1.66 MB OTA / 640 KB LittleFS partition (partitions.csv) for plenty of headroom)</small></p>
@@ -1799,8 +1747,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.24.8"
-#define FW_BUILD   30
+#define FW_VERSION "3.25.1"
+#define FW_BUILD   32
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -3584,7 +3532,7 @@ bool publishStatusToFirebase() {
             "\",\"url\":\"" + jsonEscape(otaUrlCopy) +
             "\"},\"wifi\":{\"openFallback\":" + (allowOpenNetworkFallback ? "true" : "false") + ",\"preferred\":\"" + jsonEscape(prefCopy) +
             "\",\"networks\":" + wifiListJson +
-            "},\"health\":" + buildHealthStatusJson() + ",\"storage\":" + buildStorageJson() + ",\"telemetry\":" + buildTelemetryJson() + "}";
+            "},\"health\":" + buildHealthStatusJson() + ",\"storage\":" + buildStorageJson() + ",\"telemetry\":" + buildTelemetryJson() + ",\"battery\":" + buildBatteryStatusJson() + "}";
 
   if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(15000)) != pdTRUE) {
     Serial.println("Failed to publish status to Firebase (TLS busy)");
@@ -3670,7 +3618,7 @@ bool publishStatusUsingClient(WiFiClientSecure& client, HTTPClient& http, const 
             "\",\"url\":\"" + jsonEscape(otaUrlCopy) +
             "\"},\"wifi\":{\"openFallback\":" + (allowOpenNetworkFallback ? "true" : "false") + ",\"preferred\":\"" + jsonEscape(prefCopy) +
             "\",\"networks\":" + wifiListJson +
-            "},\"health\":" + buildHealthStatusJson() + ",\"storage\":" + buildStorageJson() + ",\"telemetry\":" + buildTelemetryJson() + "}";
+            "},\"health\":" + buildHealthStatusJson() + ",\"storage\":" + buildStorageJson() + ",\"telemetry\":" + buildTelemetryJson() + ",\"battery\":" + buildBatteryStatusJson() + "}";
 
   int code = -1;
   if (http.begin(client, url)) {
@@ -4791,7 +4739,12 @@ bool handleReadingCycle() {
   }
 
   unsigned long epoch = (unsigned long)now;
-  String payload = "{\"temp\":" + String(temp, 1) + ",\"hum\":" + String(hum, 1) + ",\"t\":" + String(epoch) + "}";
+  PowerSample pwr = samplePowerRails();
+  String payload = "{\"temp\":" + String(temp, 1) + ",\"hum\":" + String(hum, 1) + ",\"t\":" + String(epoch);
+  if (pwr.valid) {
+    payload += ",\"bv\":" + String(pwr.battV, 2) + ",\"bp\":" + String(pwr.battPct, 1);
+  }
+  payload += ",\"wv\":" + String(pwr.wallV, 2) + ",\"chg\":" + String(pwr.wallOn ? 1 : 0) + "}";
 
   bool uploaded = false;
   if (uploadsAllowedNow() && WiFi.status() == WL_CONNECTED) {
@@ -6829,6 +6782,10 @@ void setup() {
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
 
+  analogReadResolution(12);
+  analogSetPinAttenuation(BATT_ADC_PIN, ADC_11db);
+  analogSetPinAttenuation(WALL_ADC_PIN, ADC_11db);
+
   // Try the RTC before anything else needs time. If it's present and has
   // been set before (not a brand-new, never-powered module -- see
   // rtcHasValidTime()), the system clock is correct from this line on, and
@@ -6953,7 +6910,7 @@ void setup() {
       "Change dashboard login: /credentials\n"
       "Power saving: /power-saving\n"
       "OTA update: /update\n"
-      "Device health: /health\nTelemetry: /telemetry");
+      "Device health: /health");
   });
 
   server.on("/health", HTTP_GET, []() {
@@ -7307,84 +7264,6 @@ void setup() {
       delay(5000);
       ESP.restart();
     }
-  });
-
-
-  server.on("/telemetry", HTTP_GET, []() {
-    if (!requireAdminAuth()) return;
-    server.sendHeader("Cache-Control", "no-store, must-revalidate");
-    server.send(200, "text/html; charset=utf-8", telemetryPage);
-  });
-
-  server.on("/telemetry-data", HTTP_GET, []() {
-    if (!requireAdminAuth()) return;
-    server.sendHeader("Cache-Control", "no-store, must-revalidate");
-    server.send(200, "application/json", buildTelemetryJson());
-  });
-
-  server.on("/telemetry", HTTP_POST, []() {
-    if (!requireAdminAuth()) return;
-    serviceTelemetryTick(); // flush elapsed time before mutating tracker flags
-    String act = server.arg("action");
-    String vStr = server.arg("startVolts");
-    float parsedV = vStr.length() ? vStr.toFloat() : 0.0f;
-    String reply = "Updated.";
-    int statusCode = 200;
-
-    if (telemMutex == NULL || xSemaphoreTake(telemMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-      if (act == "setBattery") {
-        battTrackEnabled = (server.arg("enabled") == "1");
-        if (battTrackEnabled && parsedV >= 2.5f && parsedV <= 4.5f) battStartVolts = parsedV;
-        if (battTrackEnabled && telemSessionStartEpoch == 0) {
-          time_t nowSec = time(nullptr);
-          if ((unsigned long)nowSec >= MIN_VALID_EPOCH) telemSessionStartEpoch = (uint32_t)nowSec;
-        }
-        reply = battTrackEnabled ? "Battery tracking ON." : "Battery tracking PAUSED.";
-      } else if (act == "setVoltage") {
-        if (vStr == "0" || vStr == "0.0" || vStr == "0.00") {
-          battStartVolts = 0.0f;
-          reply = "Start voltage cleared (defaults to 4.20V / 100%).";
-        } else if (parsedV >= 2.5f && parsedV <= 4.5f) {
-          battStartVolts = parsedV;
-          reply = "Start voltage saved: " + String(parsedV, 2) + "V.";
-        } else {
-          statusCode = 400;
-          reply = "Enter a valid voltage between 2.50 and 4.50 V (or 0 to clear).";
-        }
-      } else if (act == "resetBattery") {
-        time_t nowSec = time(nullptr);
-        telemSessionStartEpoch = ((unsigned long)nowSec >= MIN_VALID_EPOCH) ? (uint32_t)nowSec : 0;
-        telemUptimeSec = 0;
-        telemModeSec[0] = telemModeSec[1] = telemModeSec[2] = telemModeSec[3] = 0;
-        telemBootCount = battTrackEnabled ? 1 : 0;
-        telemCrashCount = 0;
-        telemResetLog = "";
-        if (parsedV >= 2.5f && parsedV <= 4.5f) battStartVolts = parsedV;
-        reply = "Battery run counters reset.";
-      } else if (act == "setWifi") {
-        wifiTrackEnabled = (server.arg("enabled") == "1");
-        telemDiscStartMs = millis();
-        telemWasWifiConn = (WiFi.status() == WL_CONNECTED);
-        reply = wifiTrackEnabled ? "WiFi tracking ON." : "WiFi tracking PAUSED.";
-      } else if (act == "resetWifi") {
-        telemWifiConnSec = 0;
-        telemWifiDiscSec = 0;
-        telemWifiReconnects = 0;
-        telemWifiConnMsSum = 0;
-        telemWifiConnSamples = 0;
-        telemDiscStartMs = millis();
-        telemWasWifiConn = (WiFi.status() == WL_CONNECTED);
-        reply = "WiFi tracking counters reset.";
-      } else {
-        statusCode = 400;
-        reply = "Unknown telemetry action.";
-      }
-      if (statusCode == 200) saveTelemetryToNvsLocked();
-      if (telemMutex != NULL) xSemaphoreGive(telemMutex);
-    }
-    if (statusCode == 200) statusPublishRequested = true;
-    server.sendHeader("Cache-Control", "no-store, must-revalidate");
-    server.send(statusCode, "text/plain", reply);
   });
 
   const char* authHeaders[] = { "Authorization" };

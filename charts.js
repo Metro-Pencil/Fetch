@@ -310,6 +310,8 @@
     // x/time domain), then applyRangeSelection puts the time range back.
     if (chartTemp) chartTemp.resetZoom();
     if (chartHum) chartHum.resetZoom();
+    if (chartBattPct) chartBattPct.resetZoom();
+    if (chartBattVolt) chartBattVolt.resetZoom();
     applyRangeSelection();
   }
 
@@ -368,10 +370,12 @@
       }
     }
 
-    let tempPoints, humPoints, avgPerPoint;
+    let tempPoints, humPoints, battPctPoints, battVoltPoints, avgPerPoint;
     if (visible.length <= TARGET_POINTS){
       tempPoints = visible.map(e => ({ x: e.epochMs, y: e.temp }));
       humPoints = visible.map(e => ({ x: e.epochMs, y: e.hum }));
+      battPctPoints = visible.filter(e => typeof e.bp === 'number' && Number.isFinite(e.bp)).map(e => ({ x: e.epochMs, y: e.bp }));
+      battVoltPoints = visible.filter(e => typeof e.bv === 'number' && Number.isFinite(e.bv)).map(e => ({ x: e.epochMs, y: e.bv }));
       avgPerPoint = 1;
     } else {
       const bucketMs = (rangeEnd - rangeStart) / TARGET_POINTS;
@@ -390,10 +394,15 @@
 
       tempPoints = [];
       humPoints = [];
+      battPctPoints = [];
+      battVoltPoints = [];
       for (const entries of buckets){
         if (entries.length === 1){
-          tempPoints.push({ x: entries[0].epochMs, y: entries[0].temp });
-          humPoints.push({ x: entries[0].epochMs, y: entries[0].hum });
+          const e0 = entries[0];
+          tempPoints.push({ x: e0.epochMs, y: e0.temp });
+          humPoints.push({ x: e0.epochMs, y: e0.hum });
+          if (typeof e0.bp === 'number' && Number.isFinite(e0.bp)) battPctPoints.push({ x: e0.epochMs, y: e0.bp });
+          if (typeof e0.bv === 'number' && Number.isFinite(e0.bv)) battVoltPoints.push({ x: e0.epochMs, y: e0.bv });
           continue;
         }
         let tMin = entries[0], tMax = entries[0], hMin = entries[0], hMax = entries[0];
@@ -415,22 +424,46 @@
           [hMin, hMax].sort((a, b) => a.epochMs - b.epochMs)
             .forEach(e => humPoints.push({ x: e.epochMs, y: e.hum }));
         }
+        let bpMin = null, bpMax = null, bvMin = null, bvMax = null;
+        for (const e of entries){
+          if (typeof e.bp === 'number' && Number.isFinite(e.bp)){
+            if (!bpMin || e.bp < bpMin.bp) bpMin = e;
+            if (!bpMax || e.bp > bpMax.bp) bpMax = e;
+          }
+          if (typeof e.bv === 'number' && Number.isFinite(e.bv)){
+            if (!bvMin || e.bv < bvMin.bv) bvMin = e;
+            if (!bvMax || e.bv > bvMax.bv) bvMax = e;
+          }
+        }
+        if (bpMin){
+          if (bpMin === bpMax) battPctPoints.push({ x: bpMin.epochMs, y: bpMin.bp });
+          else [bpMin, bpMax].sort((a, b) => a.epochMs - b.epochMs).forEach(e => battPctPoints.push({ x: e.epochMs, y: e.bp }));
+        }
+        if (bvMin){
+          if (bvMin === bvMax) battVoltPoints.push({ x: bvMin.epochMs, y: bvMin.bv });
+          else [bvMin, bvMax].sort((a, b) => a.epochMs - b.epochMs).forEach(e => battVoltPoints.push({ x: e.epochMs, y: e.bv }));
+        }
       }
       avgPerPoint = Math.round(visible.length / buckets.length);
     }
 
     const pointCount = tempPoints.length; // real points only, before gap markers below
+    const battPointCount = battPctPoints.length || battVoltPoints.length;
     for (const g of gaps){
       const mid = (g.start + g.end) / 2;
       tempPoints.push({ x: mid, y: null });
       humPoints.push({ x: mid, y: null });
+      if (battPctPoints.length) battPctPoints.push({ x: mid, y: null });
+      if (battVoltPoints.length) battVoltPoints.push({ x: mid, y: null });
     }
     if (gaps.length){
       tempPoints.sort((a, b) => a.x - b.x);
       humPoints.sort((a, b) => a.x - b.x);
+      if (battPctPoints.length) battPctPoints.sort((a, b) => a.x - b.x);
+      if (battVoltPoints.length) battVoltPoints.sort((a, b) => a.x - b.x);
     }
 
-    return { tempPoints, humPoints, avgPerPoint, gaps, pointCount };
+    return { tempPoints, humPoints, battPctPoints, battVoltPoints, battPointCount, avgPerPoint, gaps, pointCount };
   }
 
   // Fills the time span of each detected offline gap with a faint shaded
@@ -577,7 +610,7 @@
     }
   };
 
-  function chartReadoutHandler(readoutElId, unit){
+  function chartReadoutHandler(readoutElId, unit, decimals = 1){
     let lastSig = '';
     return function(context){
       const el = document.getElementById(readoutElId);
@@ -593,9 +626,9 @@
       if (sig === lastSig) return;
       lastSig = sig;
       el.classList.remove('idle');
-      let htmlOut = '<b>' + sensor.parsed.y.toFixed(1) + unit + '</b> \u00b7 ' + formatFull(sensor.parsed.x, true);
+      let htmlOut = '<b>' + sensor.parsed.y.toFixed(decimals) + unit + '</b> \u00b7 ' + formatFull(sensor.parsed.x, true);
       if (outdoor && outdoor.parsed.y !== null && outdoor.parsed.y !== undefined){
-        htmlOut += ' <span style="color:var(--muted);">· outdoor ' + outdoor.parsed.y.toFixed(1) + unit + '</span>';
+        htmlOut += ' <span style="color:var(--muted);">· outdoor ' + outdoor.parsed.y.toFixed(decimals) + unit + '</span>';
       }
       el.innerHTML = htmlOut;
     };
@@ -607,7 +640,7 @@
   // shared-axis pair. They still track the same time window together:
   // syncOtherChart()/onViewChanged() mirror pan/zoom from whichever chart
   // the user drags onto the other, so scrolling one scrolls both.
-  function buildSeriesChart(canvasId, color, bg, seriesLabel, unit, showXLabels, readoutElId){
+  function buildSeriesChart(canvasId, color, bg, seriesLabel, unit, showXLabels, readoutElId, decimals = 1){
     const ctx = document.getElementById(canvasId).getContext('2d');
     return new Chart(ctx, {
       type: 'line',
@@ -664,7 +697,7 @@
           gapShading: { gaps: [] },
           tooltip: {
             enabled: false,
-            external: chartReadoutHandler(readoutElId, unit),
+            external: chartReadoutHandler(readoutElId, unit, decimals),
             // The gap-break marker points (bucketize()'s null-y inserts) have
             // no real reading to show — filter them out rather than crash on
             // item.parsed.y.toFixed(1) or show a blank readout.
@@ -704,6 +737,8 @@
       themeColor: '#07090D',
       temp: '#F5A66B', tempBg: 'rgba(245,166,107,0.12)',
       hum: '#7DC4E4', humBg: 'rgba(125,196,228,0.10)',
+      battPct: '#4ADE80', battPctBg: 'rgba(74,222,128,0.12)',
+      battVolt: '#C084FC', battVoltBg: 'rgba(192,132,252,0.12)',
       outdoor: 'rgba(226,232,240,0.52)', outdoorBg: 'rgba(226,232,240,0.05)',
       grid: 'rgba(255,255,255,0.07)', xTicks: 'rgba(235,233,228,0.58)',
       gapFill: 'rgba(255,255,255,0.06)', gapStroke: 'rgba(255,255,255,0.22)',
@@ -714,6 +749,8 @@
       themeColor: '#0B0F14',
       temp: '#FF8A5B', tempBg: 'rgba(255,138,91,0.08)',
       hum: '#4FC3E8', humBg: 'rgba(79,195,232,0.06)',
+      battPct: '#34D399', battPctBg: 'rgba(52,211,153,0.08)',
+      battVolt: '#A78BFA', battVoltBg: 'rgba(167,139,250,0.08)',
       outdoor: 'rgba(148,163,184,0.65)', outdoorBg: 'rgba(148,163,184,0.06)',
       grid: '#1A222C', xTicks: '#525C6B',
       gapFill: 'rgba(120,132,148,0.10)', gapStroke: 'rgba(120,132,148,0.35)',
@@ -724,6 +761,8 @@
       themeColor: '#F3EFE9',
       temp: '#9E6B43', tempBg: 'rgba(158,107,67,0.10)',
       hum: '#4A6B68', humBg: 'rgba(74,107,104,0.10)',
+      battPct: '#2E7D5B', battPctBg: 'rgba(46,125,91,0.10)',
+      battVolt: '#7A5499', battVoltBg: 'rgba(122,84,153,0.10)',
       outdoor: 'rgba(115,104,94,0.55)', outdoorBg: 'rgba(115,104,94,0.06)',
       grid: 'rgba(36,29,24,0.08)', xTicks: '#73685E',
       gapFill: 'rgba(115,104,94,0.10)', gapStroke: 'rgba(115,104,94,0.32)',
@@ -744,8 +783,10 @@
   function updateChartsTheme(){
     const pal = getChartThemePalette();
     const pairs = [
-      [chartTemp, pal.temp, pal.tempBg],
-      [chartHum,  pal.hum,  pal.humBg]
+      [chartTemp,     pal.temp,     pal.tempBg],
+      [chartHum,      pal.hum,      pal.humBg],
+      [chartBattPct,  pal.battPct,  pal.battPctBg],
+      [chartBattVolt, pal.battVolt, pal.battVoltBg]
     ];
     for (const [ch, col, bg] of pairs){
       if (!ch) continue;
@@ -888,12 +929,23 @@
   }
 
   function ensureChart(){
-    if (chartTemp && chartHum) return;
     const pal = getChartThemePalette();
-    chartTemp = buildSeriesChart('rt-chart-temp', pal.temp, pal.tempBg, 'Temperature', '°C', true, 'temp-readout');
-    chartHum = buildSeriesChart('rt-chart-hum', pal.hum, pal.humBg, 'Humidity', '%RH', true, 'hum-readout');
-    attachSmartChartTouch(chartTemp);
-    attachSmartChartTouch(chartHum);
+    if (!chartTemp){
+      chartTemp = buildSeriesChart('rt-chart-temp', pal.temp, pal.tempBg, 'Temperature', '°C', true, 'temp-readout', 1);
+      attachSmartChartTouch(chartTemp);
+    }
+    if (!chartHum){
+      chartHum = buildSeriesChart('rt-chart-hum', pal.hum, pal.humBg, 'Humidity', '%RH', true, 'hum-readout', 1);
+      attachSmartChartTouch(chartHum);
+    }
+    if (!chartBattPct && document.getElementById('rt-chart-batt-pct')){
+      chartBattPct = buildSeriesChart('rt-chart-batt-pct', pal.battPct, pal.battPctBg, 'Battery Percentage', '%', true, 'batt-pct-readout', 1);
+      attachSmartChartTouch(chartBattPct);
+    }
+    if (!chartBattVolt && document.getElementById('rt-chart-batt-volt')){
+      chartBattVolt = buildSeriesChart('rt-chart-batt-volt', pal.battVolt, pal.battVoltBg, 'Battery Voltage', 'V', true, 'batt-volt-readout', 2);
+      attachSmartChartTouch(chartBattVolt);
+    }
     updateChartsTheme();
   }
 
@@ -922,15 +974,20 @@
   // the x (time) axis is mirrored — temp and humidity have different units,
   // so each chart's y-axis zoom/pan stays independent.
   function syncOtherChart({ chart }){
-    const other = chart === chartTemp ? chartHum : chartTemp;
-    if (!other) return;
-    other.options.scales.x.min = chart.scales.x.min;
-    other.options.scales.x.max = chart.scales.x.max;
-    other.update('none');
+    [chartTemp, chartHum, chartBattPct, chartBattVolt].forEach(other => {
+      if (!other || other === chart) return;
+      other.options.scales.x.min = chart.scales.x.min;
+      other.options.scales.x.max = chart.scales.x.max;
+      other.update('none');
+    });
   }
 
   function setChartDomain(min, max, extraNote){
-    [chartTemp, chartHum].forEach(c => { c.options.scales.x.min = min; c.options.scales.x.max = max; });
+    [chartTemp, chartHum, chartBattPct, chartBattVolt].forEach(c => {
+      if (!c) return;
+      c.options.scales.x.min = min;
+      c.options.scales.x.max = max;
+    });
     redrawChart(min, max, extraNote);
   }
 
@@ -1002,7 +1059,7 @@
     chart._autoYMax = nextMax;
   }
 
-  function updateSeriesStats(elId, pts, unit){
+  function updateSeriesStats(elId, pts, unit, decimals = 1){
     const el = document.getElementById(elId);
     if (!el) return;
     let lo = Infinity, hi = -Infinity, sum = 0, n = 0;
@@ -1020,14 +1077,235 @@
     }
     const avg = sum / n;
     el.innerHTML =
-      '<span>Min <b>' + lo.toFixed(1) + unit + '</b></span>' +
-      '<span>Avg <b>' + avg.toFixed(1) + unit + '</b></span>' +
-      '<span>Max <b>' + hi.toFixed(1) + unit + '</b></span>';
+      '<span>Min <b>' + lo.toFixed(decimals) + unit + '</b></span>' +
+      '<span>Avg <b>' + avg.toFixed(decimals) + unit + '</b></span>' +
+      '<span>Max <b>' + hi.toFixed(decimals) + unit + '</b></span>';
+  }
+
+
+  function formatHoursRemaining(hours){
+    if (!Number.isFinite(hours) || hours < 0) return { val: '—', unit: 'h' };
+    if (hours >= 48){
+      const d = Math.floor(hours / 24);
+      const h = Math.round(hours - d * 24);
+      return { val: d + 'd ' + h, unit: 'h' };
+    }
+    return { val: hours >= 10 ? hours.toFixed(0) : hours.toFixed(1), unit: 'h' };
+  }
+
+  function analyzeBatteryTrend(sorted){
+    // Inspect recent battery percentage readings regardless of D35 chg flag so we catch:
+    //  1) Real draining even if D35 is floating/reporting 5V or charger failed ("Not Charging / Error")
+    //  2) Real charging from steady % rise even before the D35 resistor divider is wired up
+    const pts = [];
+    for (let i = sorted.length - 1; i >= 0; i--){
+      const e = sorted[i];
+      if (typeof e.bp !== 'number' || !Number.isFinite(e.bp)) continue;
+      pts.push(e);
+      if (pts.length >= 4 && (pts[0].epochMs - e.epochMs) >= 45 * 60 * 1000) break;
+      if (pts.length > 1 && (pts[0].epochMs - e.epochMs) > 2 * 3600 * 1000) break;
+    }
+    if (pts.length < 3) return { state: 'insufficient', deltaPct: 0, slopePctPerHr: 0, spanMin: 0, sampleCount: pts.length };
+    pts.reverse();
+    const t0 = pts[0].epochMs;
+    const spanMs = pts[pts.length - 1].epochMs - t0;
+    const spanMin = spanMs / 60000;
+    if (spanMin < 10) return { state: 'insufficient', deltaPct: 0, slopePctPerHr: 0, spanMin, sampleCount: pts.length };
+
+    // Trim-averaged start & end to ignore single-sample ADC jitter
+    const edgeN = Math.min(2, Math.floor(pts.length / 3) || 1);
+    let startAvg = 0, endAvg = 0;
+    for (let i = 0; i < edgeN; i++){
+      startAvg += pts[i].bp;
+      endAvg += pts[pts.length - 1 - i].bp;
+    }
+    startAvg /= edgeN;
+    endAvg /= edgeN;
+    const deltaPct = endAvg - startAvg;
+
+    // Linear regression slope (%/hr)
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    const n = pts.length;
+    for (const p of pts){
+      const x = (p.epochMs - t0) / 3600000;
+      const y = p.bp;
+      sx += x; sy += y; sxx += x * x; sxy += x * y;
+    }
+    const denom = n * sxx - sx * sx;
+    const slopePctPerHr = denom > 1e-6 ? ((n * sxy - sx * sy) / denom) : 0;
+
+    let state = 'steady';
+    if (deltaPct <= -1.2 && slopePctPerHr <= -0.4){
+      state = 'draining';
+    } else if (deltaPct >= 1.5 && slopePctPerHr >= 0.5){
+      state = 'charging';
+    }
+    return { state, deltaPct, slopePctPerHr, spanMin, sampleCount: n };
+  }
+
+  function estimateRemainingHours(sorted, currentPct, wallOn, trend){
+    // 1. If the live trend window already confirms draining (even if D35 says 5V!), use it immediately
+    if (trend && trend.state === 'draining' && trend.slopePctPerHr <= -0.05 && trend.slopePctPerHr >= -50){
+      const drainRate = -trend.slopePctPerHr;
+      const hrs = Math.max(0, currentPct / drainRate);
+      return {
+        hours: hrs,
+        sub: (wallOn ? 'Not charging · ' : 'Measured ') + drainRate.toFixed(2) + '%/hr'
+      };
+    }
+
+    // 2. Otherwise scan up to 24h of recent unplugged readings for a longer-window drain rate
+    const drainPts = [];
+    for (let i = sorted.length - 1; i >= 0; i--){
+      const e = sorted[i];
+      if (typeof e.bp !== 'number' || !Number.isFinite(e.bp)) continue;
+      if (e.chg === 1) break;
+      drainPts.push(e);
+      if (drainPts.length > 1 && (drainPts[0].epochMs - e.epochMs) > 24 * 3600 * 1000) break;
+    }
+    if (drainPts.length >= 3){
+      drainPts.reverse();
+      const t0 = drainPts[0].epochMs;
+      const spanHours = (drainPts[drainPts.length - 1].epochMs - t0) / 3600000;
+      if (spanHours >= (10 / 60)){
+        let sx = 0, sy = 0, sxx = 0, sxy = 0;
+        const n = drainPts.length;
+        for (const p of drainPts){
+          const x = (p.epochMs - t0) / 3600000;
+          const y = p.bp;
+          sx += x; sy += y; sxx += x * x; sxy += x * y;
+        }
+        const denom = n * sxx - sx * sx;
+        if (denom > 1e-6){
+          const slopePctPerHr = (n * sxy - sx * sy) / denom;
+          if (slopePctPerHr <= -0.05 && slopePctPerHr >= -50){
+            const drainRate = -slopePctPerHr;
+            const hrs = Math.max(0, currentPct / drainRate);
+            return {
+              hours: hrs,
+              sub: (wallOn ? 'Plugged in · ' : '') + 'Measured ' + drainRate.toFixed(2) + '%/hr'
+            };
+          }
+        }
+      }
+    }
+
+    // 3. Fallback: 3600 mAh 1S3P pack estimate by active power mode
+    const mode = (typeof lastKnownPowerMode === 'string' && lastKnownPowerMode) ? lastKnownPowerMode : 'normal';
+    const modeMa = mode === 'high' ? 18 : (mode === 'medium' ? 45 : (mode === 'low' ? 75 : 110));
+    const usableMah = 3600 * 0.90;
+    const fullHours = usableMah / modeMa;
+    const hrs = Math.max(0, fullHours * (currentPct / 100));
+    return {
+      hours: hrs,
+      sub: (wallOn ? 'Plugged in · ' : '') + '3600 mAh model (' + mode + ')'
+    };
+  }
+
+  function updateBatteryKpis(sorted, liveBatt){
+    const pctValEl  = document.getElementById('batt-pct-value');
+    const pctAgeEl  = document.getElementById('batt-pct-age');
+    const voltValEl = document.getElementById('batt-volt-value');
+    const voltSubEl = document.getElementById('batt-volt-sub');
+    const etaValEl  = document.getElementById('batt-eta-value');
+    const etaSubEl  = document.getElementById('batt-eta-sub');
+    const wallValEl = document.getElementById('batt-wall-value');
+    const wallSubEl = document.getElementById('batt-wall-sub');
+    const pillEl    = document.getElementById('batt-power-pill');
+    if (!pctValEl) return;
+
+    let latest = null;
+    for (let i = sorted.length - 1; i >= 0; i--){
+      const e = sorted[i];
+      if ((typeof e.bv === 'number' && Number.isFinite(e.bv)) || (typeof e.wv === 'number' && Number.isFinite(e.wv))){
+        latest = e;
+        break;
+      }
+    }
+
+    const useLive = liveBatt && liveBatt.valid && (!latest || (typeof latest.bv !== 'number'));
+    const bv = useLive ? Number(liveBatt.v) : (latest && typeof latest.bv === 'number' ? latest.bv : null);
+    const bp = useLive ? Number(liveBatt.pct) : (latest && typeof latest.bp === 'number' ? latest.bp : null);
+    const wv = (liveBatt && typeof liveBatt.wallV === 'number' && !latest) ? Number(liveBatt.wallV)
+             : (latest && typeof latest.wv === 'number' ? latest.wv : (liveBatt && typeof liveBatt.wallV === 'number' ? Number(liveBatt.wallV) : null));
+    const wallOn = (latest && typeof latest.chg === 'number') ? (latest.chg === 1)
+                 : Boolean(liveBatt && liveBatt.wallOn);
+
+    const trend = analyzeBatteryTrend(sorted);
+    const chargeFault = wallOn && trend.state === 'draining' && (bp === null || bp < 98);
+
+    if (bp !== null && Number.isFinite(bp)){
+      pctValEl.innerHTML = bp.toFixed(0) + '<span class="unit">%</span>';
+      if (pctAgeEl) pctAgeEl.textContent = latest ? formatAge(latest.epochMs) : 'live from /status';
+    } else {
+      pctValEl.innerHTML = '—<span class="unit">%</span>';
+      if (pctAgeEl) pctAgeEl.textContent = 'no data yet';
+    }
+
+    if (bv !== null && Number.isFinite(bv)){
+      voltValEl.innerHTML = bv.toFixed(2) + '<span class="unit">V</span>';
+      if (voltSubEl) voltSubEl.textContent = '1S3P · 3600 mAh';
+    } else {
+      voltValEl.innerHTML = '—<span class="unit">V</span>';
+      if (voltSubEl) voltSubEl.textContent = '1S3P · 3600 mAh';
+    }
+
+    if (wv !== null && Number.isFinite(wv)){
+      wallValEl.innerHTML = wv.toFixed(2) + '<span class="unit">V</span>';
+      if (wallSubEl){
+        if (chargeFault){
+          wallSubEl.textContent = 'Not charging · dropped ' + Math.abs(trend.deltaPct).toFixed(1) + '% in ' + Math.round(trend.spanMin) + 'm';
+        } else if (wallOn){
+          wallSubEl.textContent = trend.state === 'charging'
+            ? ('5V detected · +' + trend.slopePctPerHr.toFixed(1) + '%/hr')
+            : '5V detected · monitoring % trend';
+        } else if (trend.state === 'charging'){
+          wallSubEl.textContent = 'D35 unwired · rising +' + trend.slopePctPerHr.toFixed(1) + '%/hr';
+        } else if (trend.state === 'draining'){
+          wallSubEl.textContent = 'Not charging · ' + trend.slopePctPerHr.toFixed(1) + '%/hr';
+        } else {
+          wallSubEl.textContent = 'Unplugged / D35 unwired';
+        }
+      }
+    } else {
+      wallValEl.innerHTML = '—<span class="unit">V</span>';
+      if (wallSubEl) wallSubEl.textContent = 'no data yet';
+    }
+
+    if (bp !== null && Number.isFinite(bp)){
+      const est = estimateRemainingHours(sorted, bp, wallOn && !chargeFault, trend);
+      const fmt = formatHoursRemaining(est.hours);
+      etaValEl.innerHTML = fmt.val + '<span class="unit">' + fmt.unit + '</span>';
+      if (etaSubEl) etaSubEl.textContent = est.sub;
+    } else {
+      etaValEl.innerHTML = '—<span class="unit">h</span>';
+      if (etaSubEl) etaSubEl.textContent = 'awaiting D34 readings';
+    }
+
+    if (pillEl){
+      pillEl.classList.remove('batt-pill-warn', 'batt-pill-ok');
+      if (bv === null && wv === null){
+        pillEl.textContent = 'Awaiting D34/D35';
+      } else if (chargeFault){
+        pillEl.textContent = 'Not Charging / Error';
+        pillEl.classList.add('batt-pill-warn');
+      } else if (wallOn){
+        pillEl.textContent = (bv !== null && bv >= 4.16) ? 'Full (USB 5V)' : 'Charging (USB 5V)';
+        pillEl.classList.add('batt-pill-ok');
+      } else if (trend.state === 'charging'){
+        pillEl.textContent = 'Charging (by % trend)';
+        pillEl.classList.add('batt-pill-ok');
+      } else if (trend.state === 'draining'){
+        pillEl.textContent = 'Not Charging · On Battery';
+      } else {
+        pillEl.textContent = 'On Battery';
+      }
+    }
   }
 
   function redrawChart(rangeStart, rangeEnd, extraNote){
     const sorted = getValidSorted();
-    const { tempPoints, humPoints, avgPerPoint, gaps, pointCount } = bucketize(sorted, rangeStart, rangeEnd);
+    const { tempPoints, humPoints, battPctPoints, battVoltPoints, battPointCount, avgPerPoint, gaps, pointCount } = bucketize(sorted, rangeStart, rangeEnd);
     chartTemp.data.datasets[0].data = tempPoints;
     chartHum.data.datasets[0].data = humPoints;
     const weather = weatherOverlayPoints(rangeStart, rangeEnd);
@@ -1038,10 +1316,34 @@
     applyYAxisBounds(chartTemp, tempPoints, weather.tempPoints, 2.0, null, null);
     applyYAxisBounds(chartHum, humPoints, weather.humPoints, 6.0, 0, 100);
     const rawVis = sorted.filter(e => e.epochMs >= rangeStart && e.epochMs <= rangeEnd);
-    updateSeriesStats('temp-stats', rawVis.map(e => ({ y: e.temp })), '°C');
-    updateSeriesStats('hum-stats', rawVis.map(e => ({ y: e.hum })), '%');
+    updateSeriesStats('temp-stats', rawVis.map(e => ({ y: e.temp })), '°C', 1);
+    updateSeriesStats('hum-stats', rawVis.map(e => ({ y: e.hum })), '%', 1);
     chartTemp.update('none');
     chartHum.update('none');
+
+    // Battery & Power charts (D34 & D35)
+    if (chartBattPct && chartBattVolt){
+      chartBattPct.data.datasets[0].data = battPctPoints;
+      chartBattVolt.data.datasets[0].data = battVoltPoints;
+      chartBattPct.options.plugins.gapShading.gaps = gaps;
+      chartBattVolt.options.plugins.gapShading.gaps = gaps;
+      applyYAxisBounds(chartBattPct, battPctPoints, null, 10.0, 0, 100);
+      applyYAxisBounds(chartBattVolt, battVoltPoints, null, 0.25, 2.8, 4.4);
+      updateSeriesStats('batt-pct-stats', rawVis.filter(e => typeof e.bp === 'number').map(e => ({ y: e.bp })), '%', 1);
+      updateSeriesStats('batt-volt-stats', rawVis.filter(e => typeof e.bv === 'number').map(e => ({ y: e.bv })), 'V', 2);
+      chartBattPct.update('none');
+      chartBattVolt.update('none');
+    }
+    const battEmpty = document.getElementById('batt-chart-empty');
+    if (battEmpty) battEmpty.style.display = battPointCount > 0 ? 'none' : '';
+    const battCap = document.getElementById('batt-chart-caption');
+    if (battCap){
+      battCap.textContent = battPointCount > 0
+        ? (battPointCount + ' battery point' + (battPointCount === 1 ? '' : 's') + ' in view · synced with weather graphs')
+        : 'Synced with Time range above · awaiting D34/D35 readings';
+    }
+    const liveBatt = (typeof lastDeviceStatus === 'object' && lastDeviceStatus) ? lastDeviceStatus.battery : null;
+    updateBatteryKpis(sorted, liveBatt);
     // Fire-and-forget: makes sure the cache actually covers what was just
     // drawn, fetching/extending it if not. Never awaited here -- redrawChart
     // must stay synchronous (called from live polls, pan/zoom, range

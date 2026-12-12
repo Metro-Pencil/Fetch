@@ -64,6 +64,8 @@
   }
   let chartTemp = null;
   let chartHum = null;
+  let chartBattPct = null;
+  let chartBattVolt = null;
   let autoTimer = null;
   let viewChangeTimer = null;
 
@@ -830,6 +832,10 @@
       .map(([key, v]) => {
         const k = Number(key);
         const e = { key: k, rawKey: key, temp: Number(v.temp), hum: Number(v.hum) };
+        if (v.bv !== undefined && v.bv !== null && !isNaN(Number(v.bv))) e.bv = Number(v.bv);
+        if (v.bp !== undefined && v.bp !== null && !isNaN(Number(v.bp))) e.bp = Number(v.bp);
+        if (v.wv !== undefined && v.wv !== null && !isNaN(Number(v.wv))) e.wv = Number(v.wv);
+        if (v.chg !== undefined && v.chg !== null) e.chg = Number(v.chg) ? 1 : 0;
         // RTC-stamped reading: epochMs is a known fact, not an estimate.
         // Set it now so it's never touched by the anchoring code below.
         if (isAbsoluteKey(k)) e.epochMs = k * 1000;

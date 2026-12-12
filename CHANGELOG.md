@@ -1,3 +1,11 @@
+## v3.25.1 (FW Build 32)
+- **Battery Charge Verification (Trend Watchdog)**: Continuously monitors the recent battery percentage trend even when D35 reports 5V or is not wired yet. If battery percentage drops over the observation window while marked as charging, the dashboard flags **Not Charging / Error** and switches the remaining-hours estimate to the live measured drain rate; if D35 is unwired and percentage rises steadily, it detects **Charging (by % trend)** automatically.
+
+## v3.25.0 (FW Build 31)
+- **Firmware (D34 & D35 ADC Sensing)**: Added 12-bit ADC1 sampling on `GPIO 34` (1S3P 3600 mAh Li-ion pack via 100 kΩ / 100 kΩ divider) and `GPIO 35` (5 V USB/wall adapter via 100 kΩ / 100 kΩ divider). Readings now store battery voltage (`bv`), battery percentage (`bp`), wall voltage (`wv`), and wall-power state (`chg`) in Firebase `/readings/<epoch>.json` and publish live battery telemetry in `/status.json`.
+- **Dashboard (Battery & Power Section)**: Added a dedicated **Battery & Power** section under Graphs with live KPI tiles (Battery %, Voltage, Wall Power D35, and Estimated Hours Remaining) plus synchronized interactive **Battery Percentage** and **Battery Voltage** charts matching the weather graphs (zoom/pan, hover readout, Min/Avg/Max bar, offline gap shading, and theme support).
+- **ESP32 Local Website**: Removed the `/telemetry` webpage, `/telemetry-data` & `/telemetry` HTTP routes, and all Telemetry navigation links from the on-device web portal.
+
 ## v3.24.8 (2026-12-07) — FW Build 30
 - **Automatic Cloud OTA Push on Successful GitHub Build (`.github/workflows/build.yml` + `deploy.js` + `room_logger.ino`)**: Any push to `room_logger/room_logger.ino` that compiles and publishes `firmware/latest.bin` cleanly now automatically queues an `otaUrl` command into Firebase `/cmdQueue/` (both directly from GitHub Actions using `FIREBASE_HOST`/`SECRETS_H` and as a fallback from `deploy.js`). Online ESP32s flash within ~15s; offline ESP32s pick it up automatically on reconnect.
 - **Duplicate Auto-OTA Guard (`room_logger.ino` Build 30)**: `otaUrl` now checks `targetBuild <= FW_BUILD` and skips duplicate flashes cleanly, preventing re-flash loops.

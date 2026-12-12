@@ -119,8 +119,16 @@
     border-radius:9px;padding:14px 16px;position:relative;overflow:hidden;
   }
   .stat .bar{position:absolute;left:0;top:0;bottom:0;width:3px;}
-  .stat.temp .bar{background:var(--temp);}
-  .stat.hum .bar{background:var(--hum);}
+.stat.temp .bar{background:var(--temp);}
+.stat.hum .bar{background:var(--hum);}
+.stat.batt-pct .bar{background:var(--batt-pct, #4ADE80);}
+.stat.batt-volt .bar{background:var(--batt-volt, #C084FC);}
+.stat.batt-eta .bar{background:var(--batt-eta, #FBBF24);}
+.stat.batt-wall .bar{background:var(--batt-wall, #38BDF8);}
+.batt-kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}
+@media (min-width:680px){.batt-kpis{grid-template-columns:repeat(4,minmax(0,1fr));}}
+.minimal-pill-hint.batt-pill-warn{color:#FCA5A5;border-color:rgba(248,113,113,0.45);background:rgba(248,113,113,0.12);}
+.minimal-pill-hint.batt-pill-ok{color:#86EFAC;border-color:rgba(74,222,128,0.40);background:rgba(74,222,128,0.10);}
   .stat .label{font-size:11px;color:var(--muted);letter-spacing:.06em;text-transform:uppercase;font-family:var(--mono);}
   .stat .value{
     font-family:var(--mono);font-size:30px;font-weight:600;margin-top:6px;
@@ -153,8 +161,10 @@
     color:var(--muted);
   }
   .chart-panel-label .dot{width:6px;height:6px;border-radius:50%;flex-shrink:0;}
-  .chart-panel-label.temp .dot{background:var(--temp);}
-  .chart-panel-label.hum .dot{background:var(--hum);}
+.chart-panel-label.temp .dot{background:var(--temp);}
+.chart-panel-label.hum .dot{background:var(--hum);}
+.chart-panel-label.batt-pct .dot{background:var(--batt-pct, #4ADE80);}
+.chart-panel-label.batt-volt .dot{background:var(--batt-volt, #C084FC);}
   /* Doubles as the static unit label ("°C") and, on hover/tap, a fixed
      readout for the hovered point's time + value — replaces the old
      Chart.js floating tooltip box so hover detail never covers the line. */
@@ -350,7 +360,7 @@
   }
 
 
-/* v3.24.8 Global persistent button spinner & inline confirmation */
+/* v3.25.1 Global persistent button spinner & inline confirmation */
 @keyframes btnSpinRot { to { transform: rotate(360deg); } }
 .btn-spin {
   display: inline-block;

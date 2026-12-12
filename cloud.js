@@ -44,6 +44,9 @@
   }
 
   function renderStatusUi(){
+    if (typeof updateBatteryKpis === 'function' && typeof getValidSorted === 'function'){
+      updateBatteryKpis(getValidSorted(), (lastDeviceStatus && lastDeviceStatus.battery) ? lastDeviceStatus.battery : null);
+    }
     const status = lastFetchedStatus;
     const dashMsg = document.getElementById('dash-msg');
     if (!status || !status.ip) return;
