@@ -515,6 +515,8 @@
   }
   .chart-panel-label.temp .readout b { color: var(--temp); }
   .chart-panel-label.hum .readout b { color: var(--hum); }
+  .chart-panel-label.batt-pct .readout b { color: var(--batt-pct, #4ADE80); }
+  .chart-panel-label.batt-volt .readout b { color: var(--batt-volt, #C084FC); }
   @media (max-width: 600px) {
     #view-graphs .chart-panel-label .readout {
       max-width: 100% !important;

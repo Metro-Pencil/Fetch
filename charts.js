@@ -1236,7 +1236,7 @@
 
     if (bp !== null && Number.isFinite(bp)){
       pctValEl.innerHTML = bp.toFixed(0) + '<span class="unit">%</span>';
-      if (pctAgeEl) pctAgeEl.textContent = latest ? formatAge(latest.epochMs) : 'live from /status';
+      if (pctAgeEl) pctAgeEl.textContent = latest ? (timeAgo(Date.now() - latest.epochMs) + ' · ' + formatClock(latest.epochMs)) : 'live from /status';
     } else {
       pctValEl.innerHTML = '—<span class="unit">%</span>';
       if (pctAgeEl) pctAgeEl.textContent = 'no data yet';
@@ -1342,7 +1342,7 @@
         ? (battPointCount + ' battery point' + (battPointCount === 1 ? '' : 's') + ' in view · synced with weather graphs')
         : 'Synced with Time range above · awaiting D34/D35 readings';
     }
-    const liveBatt = (typeof lastDeviceStatus === 'object' && lastDeviceStatus) ? lastDeviceStatus.battery : null;
+    const liveBatt = (typeof lastFetchedStatus === 'object' && lastFetchedStatus) ? lastFetchedStatus.battery : null;
     updateBatteryKpis(sorted, liveBatt);
     // Fire-and-forget: makes sure the cache actually covers what was just
     // drawn, fetching/extending it if not. Never awaited here -- redrawChart

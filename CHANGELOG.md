@@ -1,3 +1,8 @@
+## v3.25.2 (FW Build 33)
+- **Critical Graph Load Fix**: Fixed `ReferenceError: lastDeviceStatus is not defined` in `cloud.js` (`renderStatusUi`) and `charts.js` (`redrawChart`), which was aborting `fetchReadings()` before any chart could render; replaced with `lastFetchedStatus`.
+- **Critical Battery Age Fix**: Fixed `ReferenceError: formatAge is not defined` in `updateBatteryKpis()`; now uses the dashboard's `timeAgo(...) + ' · ' + formatClock(...)` formatter.
+- **UI & Mobile Layout Fix**: Fixed `.batt-kpis` horizontal overflow caused by `.stat { min-width: 140px }` inside the CSS grid, standardized the Battery & Power KPIs to a clean responsive 2×2 grid matching `.readings-top`, moved `#batt-chart-empty` out of absolute overlay so it never collides with chart titles, and added theme-matched readout bold colors for battery charts.
+
 ## v3.25.1 (FW Build 32)
 - **Battery Charge Verification (Trend Watchdog)**: Continuously monitors the recent battery percentage trend even when D35 reports 5V or is not wired yet. If battery percentage drops over the observation window while marked as charging, the dashboard flags **Not Charging / Error** and switches the remaining-hours estimate to the live measured drain rate; if D35 is unwired and percentage rises steadily, it detects **Charging (by % trend)** automatically.
 
