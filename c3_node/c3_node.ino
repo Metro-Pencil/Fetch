@@ -21,15 +21,12 @@
  */
 
 #include <WiFi.h>
-#include <WiFiMulti.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <WebServer.h>
-#include <ESPmDNS.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <Update.h>
-#include <LittleFS.h>
 #include <Preferences.h>
 #include <time.h>
 #include <vector>
@@ -56,9 +53,9 @@
   };
 #endif
 
-#define C3_FW_VERSION "2.1.0"
-#define C3_FW_BUILD   6
-#define FW_NAME       C3_FW_VERSION "#6"
+#define C3_FW_VERSION "2.1.1"
+#define C3_FW_BUILD   7
+#define FW_NAME       C3_FW_VERSION "#7"
 #define LED_PIN       8         // ESP32-C3 Super Mini onboard blue LED (active LOW)
 #define ESPNOW_MAGIC  0xE5
 #define OTA_CHUNK_MAX 224
@@ -102,10 +99,8 @@ static const uint8_t BCAST_MAC[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 static const int WIFI_SEED_COUNT = sizeof(WIFI_NETWORKS) / sizeof(WIFI_NETWORKS[0]);
 
 static std::vector<WifiEntry> wifiNetworks;
-static WiFiMulti   wifiMulti;
 static WebServer   server(80);
 static Preferences prefs;
-static bool        fsOk = false;
 
 static String currentFirebaseHost = FIREBASE_HOST_DEFAULT;
 static String currentFirebaseAuth = FIREBASE_AUTH_DEFAULT;
@@ -126,7 +121,6 @@ static bool          bootGhChecked   = false;
 
 static bool   ledUserOn   = false;
 static bool   pinTestHigh = false;
-static bool   mdnsStarted = false;
 static bool   ntpStarted  = false;
 static String lastFbResult = "Not published yet";
 static unsigned long lastFbPublishMs = 0;
@@ -264,57 +258,50 @@ static void saveSettings() {
 }
 
 static void saveWifiNetworksToDisk() {
-  if (!fsOk) return;
-  File f = LittleFS.open("/wifi_networks.txt", "w");
-  if (!f) return;
+  String blob;
   for (size_t i = 0; i < wifiNetworks.size(); i++) {
     const WifiEntry& e = wifiNetworks[i];
-    f.printf("%s\t%s\t%s\t%s\t%s\t%s\n",
-             e.ssid.c_str(), e.password.c_str(),
-             ipToStr(e.staticIP).c_str(), ipToStr(e.gateway).c_str(),
-             ipToStr(e.subnet).c_str(), ipToStr(e.dns).c_str());
+    blob += e.ssid + "\t" + e.password + "\t" + ipToStr(e.staticIP) + "\t" +
+            ipToStr(e.gateway) + "\t" + ipToStr(e.subnet) + "\t" + ipToStr(e.dns) + "\n";
   }
-  f.close();
+  prefs.begin("c3node", false);
+  prefs.putString("wifiList", blob);
+  prefs.end();
 }
 
-static void rebuildWifiMulti() {
-  wifiMulti = WiFiMulti();
-  for (size_t i = 0; i < wifiNetworks.size(); i++) {
-    if (wifiNetworks[i].ssid.length() > 0) {
-      wifiMulti.addAP(wifiNetworks[i].ssid.c_str(), wifiNetworks[i].password.c_str());
-    }
-  }
-}
+static void rebuildWifiMulti() {}
 
 static void loadWifiNetworksFromDisk() {
   wifiNetworks.clear();
-  if (fsOk && LittleFS.exists("/wifi_networks.txt")) {
-    File f = LittleFS.open("/wifi_networks.txt", "r");
-    if (f) {
-      while (f.available() && (int)wifiNetworks.size() < MAX_WIFI_NETS) {
-        String line = f.readStringUntil('\n');
-        line.trim();
-        if (!line.length()) continue;
-        String parts[6];
-        int p = 0, start = 0;
-        for (int i = 0; i <= (int)line.length() && p < 6; i++) {
-          if (i == (int)line.length() || line[i] == '\t') {
-            parts[p++] = line.substring(start, i);
-            start = i + 1;
-          }
-        }
-        if (parts[0].length() > 0) {
-          WifiEntry e;
-          e.ssid     = parts[0];
-          e.password = parts[1];
-          e.staticIP = parseIpOrZero(parts[2]);
-          e.gateway  = parseIpOrZero(parts[3]);
-          e.subnet   = parseIpOrZero(parts[4]);
-          e.dns      = parseIpOrZero(parts[5]);
-          wifiNetworks.push_back(e);
-        }
+  prefs.begin("c3node", true);
+  String blob = prefs.getString("wifiList", "");
+  prefs.end();
+
+  int lineStart = 0;
+  while (lineStart < (int)blob.length() && (int)wifiNetworks.size() < MAX_WIFI_NETS) {
+    int nl = blob.indexOf('\n', lineStart);
+    if (nl < 0) nl = blob.length();
+    String line = blob.substring(lineStart, nl);
+    lineStart = nl + 1;
+    line.trim();
+    if (!line.length()) continue;
+    String parts[6];
+    int p = 0, start = 0;
+    for (int i = 0; i <= (int)line.length() && p < 6; i++) {
+      if (i == (int)line.length() || line[i] == '\t') {
+        parts[p++] = line.substring(start, i);
+        start = i + 1;
       }
-      f.close();
+    }
+    if (parts[0].length() > 0) {
+      WifiEntry e;
+      e.ssid     = parts[0];
+      e.password = parts[1];
+      e.staticIP = parseIpOrZero(parts[2]);
+      e.gateway  = parseIpOrZero(parts[3]);
+      e.subnet   = parseIpOrZero(parts[4]);
+      e.dns      = parseIpOrZero(parts[5]);
+      wifiNetworks.push_back(e);
     }
   }
   if (wifiNetworks.empty()) {
@@ -332,30 +319,34 @@ static void loadWifiNetworksFromDisk() {
     }
     if (!wifiNetworks.empty()) saveWifiNetworksToDisk();
   }
-  rebuildWifiMulti();
+}
+
+static bool tryConnectEntry(const void* entryPtr) {
+  const WifiEntry& e = *reinterpret_cast<const WifiEntry*>(entryPtr);
+  if ((uint32_t)e.staticIP != 0) {
+    WiFi.config(e.staticIP, e.gateway, e.subnet, e.dns);
+  } else {
+    WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE, INADDR_NONE);
+  }
+  WiFi.begin(e.ssid.c_str(), e.password.c_str());
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 7000) delay(100);
+  return (WiFi.status() == WL_CONNECTED);
 }
 
 static bool connectToSavedWifi() {
   if (wifiNetworks.empty()) return false;
   WiFi.mode(WIFI_STA);
-  // Try preferred SSID first if configured
   if (preferredSsid.length() > 0) {
     for (size_t i = 0; i < wifiNetworks.size(); i++) {
-      if (wifiNetworks[i].ssid == preferredSsid) {
-        if ((uint32_t)wifiNetworks[i].staticIP != 0) {
-          WiFi.config(wifiNetworks[i].staticIP, wifiNetworks[i].gateway, wifiNetworks[i].subnet, wifiNetworks[i].dns);
-        } else {
-          WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE, INADDR_NONE);
-        }
-        WiFi.begin(wifiNetworks[i].ssid.c_str(), wifiNetworks[i].password.c_str());
-        unsigned long t0 = millis();
-        while (WiFi.status() != WL_CONNECTED && millis() - t0 < 8000) delay(100);
-        if (WiFi.status() == WL_CONNECTED) return true;
-      }
+      if (wifiNetworks[i].ssid == preferredSsid && tryConnectEntry(&wifiNetworks[i])) return true;
     }
   }
-  WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE, INADDR_NONE);
-  return (wifiMulti.run(8000) == WL_CONNECTED);
+  for (size_t i = 0; i < wifiNetworks.size(); i++) {
+    if (wifiNetworks[i].ssid == preferredSsid) continue;
+    if (tryConnectEntry(&wifiNetworks[i])) return true;
+  }
+  return false;
 }
 
 // ---------------- Firebase /c3Status.json publisher ----------------
@@ -1142,7 +1133,6 @@ void setup() {
   digitalWrite(LED_PIN, HIGH);
   delay(250);
 
-  fsOk = LittleFS.begin(true);
   loadSettings();
   loadWifiNetworksFromDisk();
 
@@ -1154,7 +1144,6 @@ void setup() {
     Serial.println("[WiFi] Connected: " + WiFi.SSID() + " -> http://" + WiFi.localIP().toString() + "/");
     configTime(0, 0, "pool.ntp.org", "time.google.com");
     ntpStarted = true;
-    mdnsStarted = MDNS.begin("c3mini");
     publishC3StatusToFirebase();
   } else {
     Serial.println("[WiFi] Not connected yet; will retry in background.");
@@ -1194,7 +1183,6 @@ void loop() {
   if (!otaActive) {
     if (WiFi.status() == WL_CONNECTED) {
       if (!ntpStarted) { configTime(0, 0, "pool.ntp.org", "time.google.com"); ntpStarted = true; }
-      if (!mdnsStarted) { mdnsStarted = MDNS.begin("c3mini"); }
       if (lastFbPublishMs == 0 || (now - lastFbPublishMs >= 60000UL)) {
         publishC3StatusToFirebase();
       }

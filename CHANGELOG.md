@@ -1,3 +1,6 @@
+## v3.28.1 (Slim C3 Binary v2.1.1 #7 — Fits 1.25 MB Default OTA Partition)
+- **Slimmed `c3_node.ino` (`v2.1.1 #7`)**: Removed `LittleFS`, `ESPmDNS`, and `WiFiMulti` (storing saved Wi-Fi networks in NVS `Preferences` instead), shaving ~120–160 KB off `c3_latest.bin` so it fits comfortably inside ArduinoDroid's default 1.25 MB (`1,310,720`-byte) OTA slot while keeping 100% of direct Wi-Fi GitHub Auto-OTA, `/wifi`, `/update`, `/firebase`, Blue LED, 3.3V pin test, and ESP-NOW features.
+
 ## v3.28.0 (C3 Direct GitHub Cloud Auto-OTA v2.1.0 #6 + Dedicated Dashboard Section)
 - **Autonomous Direct Wi-Fi GitHub Auto-OTA (`c3_node.ino` v2.1.0 #6)**: ESP32-C3 Super Mini now checks `firmware/c3_version.json` on GitHub directly over Wi-Fi (20s after boot + every 10 min) and polls `/c3Cmd.json` every 15s, downloading and flashing `firmware/c3_latest.bin` itself over HTTPS (~10s, no ESP Hub or open browser required) while reporting live `otaState`, `otaPct`, and `otaMsg` to `/c3Status.json`.
 - **Dedicated `ESP32-C3 Super Mini` Dashboard Section (`index.html`, `cloud.js`)**: Standalone card showing live ONLINE/OFFLINE status, running vs. latest GitHub firmware version, real-time upload/flash progress bar, one-tap **Update C3 from GitHub (Direct Wi-Fi)** button, and direct links to every C3 admin page (`/`, `/wifi`, `/update`, `/firebase`, `c3mini.local`).
