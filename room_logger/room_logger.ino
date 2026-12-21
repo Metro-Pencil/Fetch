@@ -1,5 +1,6 @@
 #include <WiFi.h>
 #include <esp_wifi.h>
+#include <esp_now.h>
 #include <esp_system.h>
 #include <WiFiMulti.h>
 #include <WiFiClientSecure.h>
@@ -255,6 +256,382 @@ static String buildBatteryStatusJson() {
   return j;
 }
 
+
+// ============================================================================
+// ESP-NOW Hub for ESP32-C3 Super Mini (v3.26.0)
+// Runs on the Room Logger's active WiFi STA channel (peer.channel = 0) so it
+// never disrupts WiFi/Firebase. Auto-discovers the C3 via PKT_HELLO broadcasts
+// and streams .bin OTA updates in CRC-16 verified 224-byte chunks with ACK/retry.
+// ============================================================================
+#define ESPNOW_MAGIC        0xE5
+#define OTA_CHUNK_MAX       224
+
+enum EspNowPktType : uint8_t {
+  PKT_PING      = 0x01,
+  PKT_PONG      = 0x02,
+  PKT_MSG       = 0x03,
+  PKT_HELLO     = 0x04,
+  PKT_HELLO_ACK = 0x05,
+  PKT_OTA_BEGIN = 0x10,
+  PKT_OTA_DATA  = 0x11,
+  PKT_OTA_END   = 0x12,
+  PKT_OTA_ABORT = 0x13,
+  PKT_ACK       = 0x20,
+  PKT_NACK      = 0x21
+};
+
+struct __attribute__((packed)) EspNowPacket {
+  uint8_t  magic;
+  uint8_t  type;
+  uint32_t seq;
+  uint16_t len;
+  uint16_t crc16;
+  uint8_t  data[OTA_CHUNK_MAX];
+};
+
+static uint16_t espNowCalcCrc16(const EspNowPacket& pkt) {
+  uint16_t crc = 0xFFFF;
+  const uint8_t* hdr = reinterpret_cast<const uint8_t*>(&pkt);
+  for (int i = 0; i < 8; i++) {
+    crc ^= (uint16_t)hdr[i] << 8;
+    for (int b = 0; b < 8; b++) crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : (crc << 1);
+  }
+  uint16_t n = pkt.len <= OTA_CHUNK_MAX ? pkt.len : OTA_CHUNK_MAX;
+  for (uint16_t i = 0; i < n; i++) {
+    crc ^= (uint16_t)pkt.data[i] << 8;
+    for (int b = 0; b < 8; b++) crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : (crc << 1);
+  }
+  return crc;
+}
+
+static bool              espNowHubReady = false;
+static bool              espNowHasPeer = false;
+static uint8_t           espNowPeerMac[6] = {0};
+static String            espNowPeerFw = "";
+static long              espNowPeerBuild = 0;
+static String            espNowLastMsg = "";
+static unsigned long     espNowLastSeenMs = 0;
+
+static volatile bool     espNowAckReady = false;
+static volatile uint8_t  espNowAckType = 0;
+static volatile uint32_t espNowAckSeq = 0;
+static char              espNowReplyText[OTA_CHUNK_MAX + 1] = {0};
+
+static volatile bool     espNowHelloPending = false;
+static uint8_t           espNowHelloMac[6] = {0};
+static char              espNowHelloFw[64] = {0};
+
+static volatile bool     espNowAsyncMsgPending = false;
+static char              espNowAsyncMsg[OTA_CHUNK_MAX + 1] = {0};
+
+static bool              espNowOtaActive = false;
+static bool              espNowOtaFailed = false;
+static uint32_t          espNowOtaSeq = 0;
+static uint32_t          espNowOtaSentBytes = 0;
+static uint32_t          espNowOtaTotalBytes = 0;
+static uint8_t           espNowOtaBuf[OTA_CHUNK_MAX];
+static size_t            espNowOtaBufLen = 0;
+static String            espNowOtaStatusMsg = "Idle";
+
+static String espNowFormatMac(const uint8_t* m) {
+  char buf[18];
+  snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
+  return String(buf);
+}
+
+static bool espNowParseMac(const String& s, uint8_t out[6]) {
+  unsigned int b[6];
+  if (sscanf(s.c_str(), "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) return false;
+  for (int i = 0; i < 6; i++) {
+    if (b[i] > 0xFF) return false;
+    out[i] = (uint8_t)b[i];
+  }
+  return true;
+}
+
+static bool espNowSetPeerMac(const uint8_t mac[6], bool persistNvs) {
+  if (!espNowHubReady) return false;
+  if (espNowHasPeer && memcmp(espNowPeerMac, mac, 6) == 0) return true;
+  if (espNowHasPeer) esp_now_del_peer(espNowPeerMac);
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, mac, 6);
+  peer.channel = 0; // Follow Room Logger's active WiFi STA channel automatically
+  peer.ifidx   = WIFI_IF_STA;
+  peer.encrypt = false;
+  if (esp_now_add_peer(&peer) != ESP_OK) return false;
+  memcpy(espNowPeerMac, mac, 6);
+  espNowHasPeer = true;
+  if (persistNvs) {
+    Preferences p;
+    if (p.begin("roomlogger", false)) {
+      p.putString("c3_mac", espNowFormatMac(mac));
+      p.end();
+    }
+  }
+  return true;
+}
+
+static void espNowSendRaw(const uint8_t* mac, EspNowPktType type, uint32_t seq, const void* payload, uint16_t len) {
+  EspNowPacket pkt = {};
+  pkt.magic = ESPNOW_MAGIC;
+  pkt.type  = (uint8_t)type;
+  pkt.seq   = seq;
+  pkt.len   = len > OTA_CHUNK_MAX ? OTA_CHUNK_MAX : len;
+  if (payload && pkt.len > 0) memcpy(pkt.data, payload, pkt.len);
+  pkt.crc16 = espNowCalcCrc16(pkt);
+  esp_now_send(mac, reinterpret_cast<const uint8_t*>(&pkt), 10 + pkt.len);
+}
+
+static bool espNowSendAndWait(EspNowPktType type, uint32_t seq, const void* payload, uint16_t len,
+                              EspNowPktType expectType, int maxRetries = 8, uint32_t waitMs = 350) {
+  if (!espNowHubReady || !espNowHasPeer) return false;
+  EspNowPacket pkt = {};
+  pkt.magic = ESPNOW_MAGIC;
+  pkt.type  = (uint8_t)type;
+  pkt.seq   = seq;
+  pkt.len   = len > OTA_CHUNK_MAX ? OTA_CHUNK_MAX : len;
+  if (payload && pkt.len > 0) memcpy(pkt.data, payload, pkt.len);
+  pkt.crc16 = espNowCalcCrc16(pkt);
+
+  for (int attempt = 1; attempt <= maxRetries; attempt++) {
+    espNowAckReady = false;
+    esp_now_send(espNowPeerMac, reinterpret_cast<const uint8_t*>(&pkt), 10 + pkt.len);
+    unsigned long t0 = millis();
+    while (millis() - t0 < waitMs) {
+      if (espNowAckReady) {
+        if (espNowAckType == (uint8_t)expectType && (expectType != PKT_ACK || espNowAckSeq == seq)) {
+          espNowLastSeenMs = millis();
+          return true;
+        }
+        if (espNowAckType == PKT_NACK) break;
+      }
+      delay(1);
+    }
+  }
+  return false;
+}
+
+static bool espNowFlushOtaBuf() {
+  if (espNowOtaBufLen == 0) return true;
+  if (!espNowSendAndWait(PKT_OTA_DATA, espNowOtaSeq, espNowOtaBuf, (uint16_t)espNowOtaBufLen, PKT_ACK, 10, 400)) {
+    espNowOtaFailed = true;
+    espNowOtaStatusMsg = "Failed at chunk " + String(espNowOtaSeq);
+    return false;
+  }
+  espNowOtaSentBytes += espNowOtaBufLen;
+  espNowOtaSeq++;
+  espNowOtaBufLen = 0;
+  return true;
+}
+
+static void espNowHubHandleRx(const uint8_t* mac, const uint8_t* data, int len);
+
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+static void onEspNowHubRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
+  espNowHubHandleRx(info->src_addr, data, len);
+}
+#else
+static void onEspNowHubRecv(const uint8_t* mac, const uint8_t* data, int len) {
+  espNowHubHandleRx(mac, data, len);
+}
+#endif
+
+static void espNowHubHandleRx(const uint8_t* mac, const uint8_t* data, int len) {
+  if (len < 10 || len > (int)sizeof(EspNowPacket)) return;
+  if (data[0] != ESPNOW_MAGIC) return;
+  EspNowPacket pkt = {};
+  memcpy(&pkt, data, len);
+  if (pkt.len > OTA_CHUNK_MAX || espNowCalcCrc16(pkt) != pkt.crc16) return;
+
+  if (pkt.type == PKT_HELLO) {
+    memcpy(espNowHelloMac, mac, 6);
+    uint16_t n = pkt.len < (sizeof(espNowHelloFw) - 1) ? pkt.len : (sizeof(espNowHelloFw) - 1);
+    memcpy(espNowHelloFw, pkt.data, n);
+    espNowHelloFw[n] = '\0';
+    espNowHelloPending = true;
+    return;
+  }
+
+  espNowAckType = pkt.type;
+  espNowAckSeq  = pkt.seq;
+  if (pkt.type == PKT_PONG || pkt.type == PKT_MSG) {
+    uint16_t n = pkt.len;
+    memcpy(espNowReplyText, pkt.data, n);
+    espNowReplyText[n] = '\0';
+    if (pkt.type == PKT_MSG) {
+      memcpy(espNowAsyncMsg, pkt.data, n);
+      espNowAsyncMsg[n] = '\0';
+      espNowAsyncMsgPending = true;
+    }
+  }
+  espNowAckReady = true;
+}
+
+static void initEspNowHub() {
+  if (espNowHubReady) return;
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("[ESP-NOW Hub] esp_now_init() failed.");
+    return;
+  }
+  esp_now_register_recv_cb(onEspNowHubRecv);
+  espNowHubReady = true;
+
+  Preferences p;
+  if (p.begin("roomlogger", true)) {
+    String savedMac = p.getString("c3_mac", "");
+    p.end();
+    uint8_t m[6];
+    if (savedMac.length() == 17 && espNowParseMac(savedMac, m)) {
+      espNowSetPeerMac(m, false);
+      Serial.println("[ESP-NOW Hub] Loaded saved C3 MAC: " + savedMac);
+    }
+  }
+  Serial.println("[ESP-NOW Hub] Ready on WiFi channel " + String(WiFi.channel()) + " (Hub MAC: " + WiFi.macAddress() + ")");
+}
+
+static void espNowUpdatePeerFwInfo(const String& fwTag) {
+  espNowPeerFw = fwTag;
+  int hashIdx = fwTag.indexOf('#');
+  if (hashIdx >= 0 && hashIdx + 1 < (int)fwTag.length()) {
+    long b = fwTag.substring(hashIdx + 1).toInt();
+    if (b > 0) espNowPeerBuild = b;
+  }
+}
+
+static void serviceEspNowHub() {
+  if (!espNowHubReady) return;
+  if (espNowHelloPending) {
+    uint8_t mac[6];
+    char fw[64];
+    noInterrupts();
+    memcpy(mac, espNowHelloMac, 6);
+    memcpy(fw, espNowHelloFw, sizeof(fw));
+    espNowHelloPending = false;
+    interrupts();
+
+    espNowSetPeerMac(mac, true);
+    espNowUpdatePeerFwInfo(String(fw));
+    espNowLastSeenMs = millis();
+    uint8_t ch = (uint8_t)WiFi.channel();
+    espNowSendRaw(mac, PKT_HELLO_ACK, ch, nullptr, 0);
+    Serial.println("[ESP-NOW Hub] Auto-paired C3 " + espNowFormatMac(mac) + " (" + espNowPeerFw + ") on ch " + String(ch));
+  }
+  if (espNowAsyncMsgPending) {
+    char buf[OTA_CHUNK_MAX + 1];
+    noInterrupts();
+    memcpy(buf, espNowAsyncMsg, sizeof(buf));
+    espNowAsyncMsgPending = false;
+    interrupts();
+    espNowLastMsg = String(buf);
+    espNowLastSeenMs = millis();
+  }
+}
+
+static const char* espNowPage = R"rawliteral(<!DOCTYPE html>
+<html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>ESP-NOW Hub (C3 Super Mini)</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 520px; margin: 28px auto; padding: 0 16px; color: #222; }
+  nav { font-size: 14px; margin-bottom: 18px; }
+  nav a { color: #0b5ed7; text-decoration: none; }
+  nav a:hover { text-decoration: underline; }
+  h2 { margin: 0 0 6px; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 14px; margin-bottom: 14px; }
+  .row { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px solid #f0f0f0; font-size: 14px; }
+  .row:last-child { border-bottom: none; }
+  input[type=text], input[type=file] { width: 100%; box-sizing: border-box; padding: 8px; font-size: 14px; margin: 6px 0 8px; }
+  button, input[type=submit] { padding: 8px 14px; border: none; border-radius: 6px; background: #1565c0; color: #fff; font-size: 14px; cursor: pointer; }
+  pre { background: #f6f8fa; border: 1px solid #e1e4e8; border-radius: 6px; padding: 10px; font-size: 12px; white-space: pre-wrap; margin: 8px 0 0; }
+  small { color: #666; display: block; margin-top: 4px; }
+</style></head><body>
+<nav>
+  <a href='/wifi'>WiFi networks</a> &middot;
+  <a href='/firebase'>Firebase</a> &middot;
+  <a href='/credentials'>Dashboard login</a> &middot;
+  <a href='/power-saving'>Power saving</a> &middot;
+  <a href='/health'>Device health</a> &middot;
+  <a href='/update'>OTA update</a>
+</nav>
+<h2>ESP-NOW Hub &rarr; C3 Super Mini</h2>
+<div class='card'>
+  <div class='row'><span>Hub WiFi Channel</span><b id='hubCh'>—</b></div>
+  <div class='row'><span>Hub MAC</span><b id='hubMac'>—</b></div>
+  <div class='row'><span>Paired C3 MAC</span><b id='c3Mac'>Not paired yet</b></div>
+  <div class='row'><span>C3 Firmware</span><b id='c3Fw'>—</b></div>
+  <div class='row'><span>Last Seen</span><b id='c3Seen'>—</b></div>
+  <div class='row'><span>Last Message</span><b id='c3Msg'>—</b></div>
+  <small>Power on your ESP32-C3 Super Mini with <code>c3_node.ino</code> and it will auto-pair within ~2 seconds.</small>
+</div>
+<div class='card'>
+  <b>Manual C3 MAC (optional)</b>
+  <input type='text' id='macIn' placeholder='AA:BB:CC:DD:EE:FF'>
+  <button onclick='saveMac()'>Save MAC</button>
+  <button onclick='pingC3()' style='margin-left:6px;'>Ping C3</button>
+  <pre id='linkOut'>Ready.</pre>
+</div>
+<div class='card'>
+  <b>Send Message over ESP-NOW</b>
+  <input type='text' id='msgIn' placeholder='Hello C3!'>
+  <button onclick='sendMsg()'>Send</button>
+  <pre id='msgOut'>—</pre>
+</div>
+<div class='card'>
+  <b>Push Firmware (.bin) to C3 over ESP-NOW</b>
+  <form id='otaForm'>
+    <input type='file' id='binFile' accept='.bin' required>
+    <input type='submit' value='Flash C3 over ESP-NOW'>
+  </form>
+  <small>Export a compiled binary for <b>ESP32C3 Dev Module</b> (~25–45s transfer, CRC-16 verified).</small>
+  <pre id='otaOut'>Select a .bin file.</pre>
+</div>
+<script>
+async function refresh(){
+  try {
+    const r = await fetch('/espnow-status');
+    const s = await r.json();
+    document.getElementById('hubCh').textContent = s.channel;
+    document.getElementById('hubMac').textContent = s.hubMac;
+    document.getElementById('c3Mac').textContent = s.hasPeer ? s.peerMac : 'Waiting for C3 auto-pair...';
+    document.getElementById('c3Fw').textContent = s.peerFw || '—';
+    document.getElementById('c3Seen').textContent = s.seenAgoSec >= 0 ? (s.seenAgoSec + 's ago') : 'never';
+    document.getElementById('c3Msg').textContent = s.lastMsg || '—';
+    if (s.hasPeer && !document.getElementById('macIn').value) document.getElementById('macIn').value = s.peerMac;
+  } catch(e){}
+}
+async function saveMac(){
+  const mac = document.getElementById('macIn').value.trim();
+  const r = await fetch('/espnow-mac?mac=' + encodeURIComponent(mac), { method: 'POST' });
+  document.getElementById('linkOut').textContent = await r.text();
+  refresh();
+}
+async function pingC3(){
+  document.getElementById('linkOut').textContent = 'Pinging C3...';
+  const r = await fetch('/espnow-ping');
+  document.getElementById('linkOut').textContent = await r.text();
+  refresh();
+}
+async function sendMsg(){
+  const t = document.getElementById('msgIn').value;
+  const r = await fetch('/espnow-msg?t=' + encodeURIComponent(t));
+  document.getElementById('msgOut').textContent = await r.text();
+  refresh();
+}
+document.getElementById('otaForm').onsubmit = async (e) => {
+  e.preventDefault();
+  const f = document.getElementById('binFile').files[0];
+  if (!f) return;
+  const out = document.getElementById('otaOut');
+  out.textContent = 'Streaming ' + f.size + ' bytes to C3 over ESP-NOW... (do not close this tab)';
+  const fd = new FormData();
+  fd.append('firmware', f, f.name);
+  const r = await fetch('/espnow-ota?size=' + f.size, { method: 'POST', body: fd });
+  out.textContent = await r.text();
+  refresh();
+};
+refresh();
+setInterval(refresh, 4000);
+</script></body></html>)rawliteral";
+
 DHT dht(DHTPIN, DHTTYPE);
 WebServer server(80);
 WiFiMulti wifiMulti;
@@ -347,7 +724,8 @@ const char* wifiPage = R"rawliteral(
   <a href='/credentials'>Dashboard login</a> &middot;
   <a href='/power-saving'>Power saving</a> &middot;
   <a href='/update'>OTA update</a> &middot;
-  <a href='/health'>Device health</a>
+  <a href='/health'>Device health</a> &middot;
+  <a href='/espnow'>ESP-NOW Hub</a>
 </nav>
 <h2>WiFi Networks</h2>
 <div id='conn-status' class='conn-box'>Checking connection...</div>
@@ -639,7 +1017,8 @@ const char* credentialsPage = R"rawliteral(
   <a href='/firebase'>Firebase</a> &middot;
   <a href='/power-saving'>Power saving</a> &middot;
   <a href='/update'>OTA update</a> &middot;
-  <a href='/health'>Device health</a>
+  <a href='/health'>Device health</a> &middot;
+  <a href='/espnow'>ESP-NOW Hub</a>
 </nav>
 <h2>Dashboard Login</h2>
 <p>This is the username/password for every protected page here, including this one.</p>
@@ -743,7 +1122,8 @@ const char* firebasePage = R"rawliteral(
   <a href='/credentials'>Dashboard login</a> &middot;
   <a href='/power-saving'>Power saving</a> &middot;
   <a href='/update'>OTA update</a> &middot;
-  <a href='/health'>Device health</a>
+  <a href='/health'>Device health</a> &middot;
+  <a href='/espnow'>ESP-NOW Hub</a>
 </nav>
 <h2>Firebase Realtime Database</h2>
 <p>Current auth token: <code>%MASKED_FB_AUTH%</code></p>
@@ -848,7 +1228,8 @@ const char* powerSavingPage = R"rawliteral(
   <a href='/firebase'>Firebase</a> &middot;
   <a href='/credentials'>Dashboard login</a> &middot;
   <a href='/update'>OTA update</a> &middot;
-  <a href='/health'>Device health</a>
+  <a href='/health'>Device health</a> &middot;
+  <a href='/espnow'>ESP-NOW Hub</a>
 </nav>
 <h2>Power Saving</h2>
 %CONTENT%
@@ -929,7 +1310,8 @@ const char* healthPage = R"rawliteral(<!DOCTYPE html>
   <a href='/firebase'>Firebase</a> &middot;
   <a href='/credentials'>Dashboard login</a> &middot;
   <a href='/power-saving'>Power saving</a> &middot;
-  <a href='/update'>OTA update</a>
+  <a href='/update'>OTA update</a> &middot;
+  <a href='/espnow'>ESP-NOW Hub</a>
 </nav>
 <h2>Device Health</h2>
 <div class='subtitle' id='pageSubtitle'>Refreshes automatically every few seconds.</div>
@@ -1105,7 +1487,8 @@ const char* updatePage = R"rawliteral(
   <a href='/firebase'>Firebase</a> &middot;
   <a href='/credentials'>Dashboard login</a> &middot;
   <a href='/power-saving'>Power saving</a> &middot;
-  <a href='/health'>Device health</a>
+  <a href='/health'>Device health</a> &middot;
+  <a href='/espnow'>ESP-NOW Hub</a>
 </nav>
 <h2>OTA Firmware Update</h2>
 <p><small>Available OTA slot: <b>%OTA_SLOT_KB% KB</b> (use custom 1.66 MB OTA / 640 KB LittleFS partition (partitions.csv) for plenty of headroom)</small></p>
@@ -1747,8 +2130,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.25.2"
-#define FW_BUILD   33
+#define FW_VERSION "3.26.1"
+#define FW_BUILD   35
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -3745,6 +4128,117 @@ void fbSseClose() {
   fbSseLineBuf = "";
 }
 
+static bool performC3OtaFromUrl(const String& url, String& errOut) {
+  if (!espNowHubReady || !espNowHasPeer) {
+    errOut = "No C3 Super Mini paired yet";
+    return false;
+  }
+  if (!url.startsWith("https://")) {
+    errOut = "URL must start with https://";
+    return false;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    errOut = "Hub WiFi not connected";
+    return false;
+  }
+
+  // Acquire TLS mutex & close SSE stream so HTTPS download has plenty of heap
+  if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(15000)) != pdTRUE) {
+    errOut = "TLS busy";
+    return false;
+  }
+  fbSseClose();
+
+  bool ok = false;
+  {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    http.setTimeout(15000);
+    if (!http.begin(client, url)) {
+      errOut = "HTTP begin failed";
+    } else {
+      int code = http.GET();
+      if (code != 200) {
+        errOut = "HTTP " + String(code);
+      } else {
+        int totalLen = http.getSize();
+        if (totalLen <= 0) {
+          errOut = "Unknown/empty Content-Length";
+        } else {
+          Serial.printf("[C3 Cloud OTA] Streaming %d bytes from %s -> C3 %s\n",
+                        totalLen, url.c_str(), espNowFormatMac(espNowPeerMac).c_str());
+          espNowOtaActive = true;
+          espNowOtaFailed = false;
+          espNowOtaSeq = 0;
+          espNowOtaSentBytes = 0;
+          espNowOtaTotalBytes = (uint32_t)totalLen;
+          espNowOtaBufLen = 0;
+
+          if (!espNowSendAndWait(PKT_OTA_BEGIN, (uint32_t)totalLen, nullptr, 0, PKT_ACK, 8, 1500)) {
+            errOut = "C3 rejected OTA_BEGIN (offline or partition error)";
+          } else {
+            WiFiClient* stream = http.getStreamPtr();
+            uint8_t chunk[OTA_CHUNK_MAX];
+            uint32_t remaining = (uint32_t)totalLen;
+            unsigned long lastDataMs = millis();
+
+            while (remaining > 0 && !espNowOtaFailed) {
+              size_t avail = stream->available();
+              if (avail > 0) {
+                size_t want = min<size_t>(avail, min<size_t>(remaining, OTA_CHUNK_MAX));
+                size_t got = stream->readBytes(chunk, want);
+                if (got > 0) {
+                  lastDataMs = millis();
+                  if (!espNowSendAndWait(PKT_OTA_DATA, espNowOtaSeq, chunk, (uint16_t)got, PKT_ACK, 10, 400)) {
+                    errOut = "ESP-NOW chunk " + String(espNowOtaSeq) + " failed";
+                    espNowOtaFailed = true;
+                    break;
+                  }
+                  espNowOtaSentBytes += got;
+                  espNowOtaSeq++;
+                  remaining -= got;
+                }
+              } else {
+                if (!http.connected() && !stream->available()) {
+                  errOut = "HTTPS stream dropped at " + String(espNowOtaSentBytes) + "/" + String(totalLen);
+                  espNowOtaFailed = true;
+                  break;
+                }
+                if (millis() - lastDataMs > 15000) {
+                  errOut = "HTTPS download stalled";
+                  espNowOtaFailed = true;
+                  break;
+                }
+                delay(2);
+              }
+            }
+
+            if (!espNowOtaFailed && remaining == 0) {
+              if (espNowSendAndWait(PKT_OTA_END, espNowOtaSeq, nullptr, 0, PKT_ACK, 8, 2000)) {
+                ok = true;
+                Serial.printf("[C3 Cloud OTA] Complete! Sent %lu bytes in %lu chunks.\n",
+                              (unsigned long)espNowOtaSentBytes, (unsigned long)espNowOtaSeq);
+              } else {
+                errOut = "C3 did not ACK OTA_END";
+              }
+            } else {
+              espNowSendAndWait(PKT_OTA_ABORT, 0, nullptr, 0, PKT_ACK, 2, 200);
+            }
+          }
+          espNowOtaActive = false;
+        }
+      }
+      http.end();
+    }
+  }
+
+  if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
+  return ok;
+}
+
+
 void executeFirebaseCommand(const String& body, const String& fbHost, const String& fbAuth, const String& cmdPath = "/cmd.json") {
   String cmdId  = jsonExtractField(body, "id");
   String action = jsonExtractField(body, "action");
@@ -3889,6 +4383,30 @@ void executeFirebaseCommand(const String& body, const String& fbHost, const Stri
       lastCmdResult = "Failed to save Preferred WiFi";
     }
     finishAck();
+  } else if (action == "c3OtaUrl") {
+    String otaUrl = jsonExtractField(body, "url");
+    long targetBld = jsonExtractField(body, "targetBuild").toInt();
+    if (targetBld > 0 && espNowPeerBuild > 0 && targetBld <= espNowPeerBuild) {
+      lastCmdStage = "completed";
+      lastCmdResult = "C3 already on Build " + String(espNowPeerBuild) + " (target " + String(targetBld) + ") -- skipped";
+      finishAck();
+      return;
+    }
+    lastCmdResult = "Streaming C3 OTA over ESP-NOW...";
+    finishAck();
+
+    String err;
+    bool ok = performC3OtaFromUrl(otaUrl, err);
+    if (ok) {
+      if (targetBld > 0) espNowPeerBuild = targetBld;
+      lastCmdStage = "completed";
+      lastCmdResult = "C3 OTA complete (Build " + String(targetBld) + ") -- C3 rebooting";
+      finishAck();
+    } else {
+      lastCmdStage = "error";
+      lastCmdResult = "C3 OTA failed: " + err;
+      finishAck();
+    }
   } else if (action == "otaUrl") {
     String otaUrl = jsonExtractField(body, "url");
     long targetBld = jsonExtractField(body, "targetBuild").toInt();
@@ -6910,7 +7428,7 @@ void setup() {
       "Change dashboard login: /credentials\n"
       "Power saving: /power-saving\n"
       "OTA update: /update\n"
-      "Device health: /health");
+      "Device health: /health\nESP-NOW Hub: /espnow");
   });
 
   server.on("/health", HTTP_GET, []() {
@@ -7266,6 +7784,131 @@ void setup() {
     }
   });
 
+
+  server.on("/espnow", HTTP_GET, []() {
+    if (!requireAdminAuth()) return;
+    server.sendHeader("Cache-Control", "no-store, must-revalidate");
+    server.send(200, "text/html; charset=utf-8", espNowPage);
+  });
+
+  server.on("/espnow-status", HTTP_GET, []() {
+    if (!requireAdminAuth()) return;
+    long seenAgo = espNowLastSeenMs ? (long)((millis() - espNowLastSeenMs) / 1000UL) : -1;
+    String j = "{\"ready\":" + String(espNowHubReady ? "true" : "false") +
+               ",\"channel\":" + String(WiFi.channel()) +
+               ",\"hubMac\":\"" + WiFi.macAddress() +
+               "\",\"hasPeer\":" + String(espNowHasPeer ? "true" : "false") +
+               ",\"peerMac\":\"" + (espNowHasPeer ? espNowFormatMac(espNowPeerMac) : String("")) +
+               "\",\"peerFw\":\"" + jsonEscape(espNowPeerFw) +
+               "\",\"lastMsg\":\"" + jsonEscape(espNowLastMsg) +
+               "\",\"seenAgoSec\":" + String(seenAgo) + "}";
+    server.sendHeader("Cache-Control", "no-store, must-revalidate");
+    server.send(200, "application/json", j);
+  });
+
+  server.on("/espnow-mac", HTTP_POST, []() {
+    if (!requireAdminAuth()) return;
+    String macStr = server.arg("mac");
+    uint8_t m[6];
+    if (!espNowParseMac(macStr, m)) {
+      server.send(400, "text/plain", "Invalid MAC format. Use AA:BB:CC:DD:EE:FF");
+      return;
+    }
+    if (espNowSetPeerMac(m, true)) {
+      server.send(200, "text/plain", "Saved C3 MAC: " + espNowFormatMac(m));
+    } else {
+      server.send(500, "text/plain", "Failed to add ESP-NOW peer.");
+    }
+  });
+
+  server.on("/espnow-ping", HTTP_GET, []() {
+    if (!requireAdminAuth()) return;
+    if (!espNowHasPeer) {
+      server.send(400, "text/plain", "No C3 paired yet. Power on the C3 or enter its MAC.");
+      return;
+    }
+    unsigned long t0 = millis();
+    if (espNowSendAndWait(PKT_PING, (uint32_t)t0, nullptr, 0, PKT_PONG, 5, 250)) {
+      espNowUpdatePeerFwInfo(String(espNowReplyText));
+      server.send(200, "text/plain", "PONG in " + String(millis() - t0) + " ms | FW: " + espNowPeerFw);
+    } else {
+      server.send(504, "text/plain", "No reply from C3 (make sure it is powered on; it auto-sweeps channels within ~2s).");
+    }
+  });
+
+  server.on("/espnow-msg", HTTP_GET, []() {
+    if (!requireAdminAuth()) return;
+    if (!espNowHasPeer) {
+      server.send(400, "text/plain", "No C3 paired yet.");
+      return;
+    }
+    String txt = server.arg("t");
+    if (espNowSendAndWait(PKT_MSG, (uint32_t)millis(), txt.c_str(), (uint16_t)min<size_t>(txt.length(), OTA_CHUNK_MAX), PKT_MSG, 5, 300)) {
+      espNowLastMsg = String(espNowReplyText);
+      server.send(200, "text/plain", "C3 replied: " + espNowLastMsg);
+    } else {
+      server.send(504, "text/plain", "Message timed out.");
+    }
+  });
+
+  server.on(
+    "/espnow-ota", HTTP_POST,
+    []() {
+      if (!requireAdminAuth()) return;
+      server.send(espNowOtaFailed ? 500 : 200, "text/plain", espNowOtaStatusMsg);
+    },
+    []() {
+      if (!requireAdminAuth()) return;
+      HTTPUpload& up = server.upload();
+      if (up.status == UPLOAD_FILE_START) {
+        espNowOtaTotalBytes = (uint32_t)server.arg("size").toInt();
+        espNowOtaActive = true;
+        espNowOtaFailed = false;
+        espNowOtaSeq = 0;
+        espNowOtaSentBytes = 0;
+        espNowOtaBufLen = 0;
+        espNowOtaStatusMsg = "Starting C3 OTA...";
+        if (!espNowHasPeer) {
+          espNowOtaFailed = true;
+          espNowOtaStatusMsg = "No C3 paired yet.";
+          return;
+        }
+        Serial.printf("[ESP-NOW OTA] Pushing %lu bytes to %s...\n",
+                      (unsigned long)espNowOtaTotalBytes, espNowFormatMac(espNowPeerMac).c_str());
+        if (espNowOtaTotalBytes == 0 || !espNowSendAndWait(PKT_OTA_BEGIN, espNowOtaTotalBytes, nullptr, 0, PKT_ACK, 8, 1200)) {
+          espNowOtaFailed = true;
+          espNowOtaStatusMsg = "C3 rejected OTA_BEGIN (check C3 partition scheme & power).";
+        }
+      } else if (up.status == UPLOAD_FILE_WRITE && !espNowOtaFailed) {
+        size_t pos = 0;
+        while (pos < up.currentSize && !espNowOtaFailed) {
+          size_t take = min<size_t>(OTA_CHUNK_MAX - espNowOtaBufLen, up.currentSize - pos);
+          memcpy(espNowOtaBuf + espNowOtaBufLen, up.buf + pos, take);
+          espNowOtaBufLen += take;
+          pos += take;
+          if (espNowOtaBufLen == OTA_CHUNK_MAX) espNowFlushOtaBuf();
+        }
+      } else if (up.status == UPLOAD_FILE_END && !espNowOtaFailed) {
+        if (espNowFlushOtaBuf()) {
+          if (espNowSendAndWait(PKT_OTA_END, espNowOtaSeq, nullptr, 0, PKT_ACK, 8, 1500)) {
+            espNowOtaStatusMsg = "C3 OTA complete! Sent " + String(espNowOtaSentBytes) + " bytes in " + String(espNowOtaSeq) + " chunks. C3 is rebooting.";
+          } else {
+            espNowOtaFailed = true;
+            espNowOtaStatusMsg = "OTA_END not acknowledged by C3.";
+          }
+        }
+        espNowOtaActive = false;
+      } else if (up.status == UPLOAD_FILE_ABORTED) {
+        espNowSendAndWait(PKT_OTA_ABORT, 0, nullptr, 0, PKT_ACK, 2, 200);
+        espNowOtaFailed = true;
+        espNowOtaActive = false;
+        espNowOtaStatusMsg = "Upload aborted.";
+      }
+    }
+  );
+
+  initEspNowHub();
+
   const char* authHeaders[] = { "Authorization" };
   server.collectHeaders(authHeaders, 1);
   server.begin();
@@ -7286,6 +7929,7 @@ void loop() {
     Serial.println("WebServer socket refreshed for current WiFi interface.");
   }
   server.handleClient();
+  serviceEspNowHub();
   handleButton();
   retryRtcIfNeeded();
   delay(1); // yield to IDLE1 so Core 1's Task Watchdog is never starved

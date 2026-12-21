@@ -1,0 +1,154 @@
+name: Build ESP32-C3 Super Mini firmware
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'c3_node/c3_node.ino'
+      - '.github/workflows/build-c3.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: c3-firmware-build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-c3:
+    runs-on: ubuntu-latest
+    env:
+      ESP32_CORE_VERSION: "3.3.13"
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Cache ESP32 core
+        id: arduino-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            /home/runner/.arduino15
+          key: esp32-c3-core-${{ env.ESP32_CORE_VERSION }}
+          restore-keys: |
+            esp32-c3-core-
+
+      - name: Install pinned ESP32 core (skipped on cache hit)
+        if: steps.arduino-cache.outputs.cache-hit != 'true'
+        run: |
+          arduino-cli config init --overwrite --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli config set network.connection_timeout 600s
+          arduino-cli core update-index
+          arduino-cli core install "esp32:esp32@${ESP32_CORE_VERSION}"
+
+      - name: Compile ESP32-C3 Super Mini binary (Minimal SPIFFS 1.9MB OTA)
+        run: |
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32c3:PartitionScheme=min_spiffs,CDCOnBoot=cdc \
+            --output-dir build_c3 \
+            ./c3_node
+          ls -lh build_c3/c3_node.ino.bin
+
+      - name: Upload C3 .bin workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: c3-firmware
+          path: build_c3/*.bin
+
+      - name: Publish firmware/c3_latest.bin & firmware/c3_version.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin "${GITHUB_REF_NAME}"
+          git checkout "${GITHUB_REF_NAME}"
+          git reset --hard "origin/${GITHUB_REF_NAME}"
+
+          mkdir -p firmware
+          cp build_c3/c3_node.ino.bin firmware/c3_latest.bin
+
+          BIN_SIZE=$(stat -c%s firmware/c3_latest.bin)
+          BIN_SHA256=$(sha256sum firmware/c3_latest.bin | awk '{print $1}')
+          BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          SHORT_SHA="${GITHUB_SHA::7}"
+          FW_VER=$(grep -m1 '#define C3_FW_VERSION' c3_node/c3_node.ino | sed -E 's/.*"([^"]+)".*/\1/')
+          FW_BLD=$(grep -m1 '#define C3_FW_BUILD' c3_node/c3_node.ino | awk '{print $3}')
+          FW_VER="${FW_VER:-unknown}"
+          FW_BLD="${FW_BLD:-0}"
+
+          cat <<EOF > firmware/c3_version.json
+          {
+            "version": "${FW_VER}",
+            "build": ${FW_BLD},
+            "commit": "${SHORT_SHA}",
+            "builtAt": "${BUILT_AT}",
+            "sizeBytes": ${BIN_SIZE},
+            "sha256": "${BIN_SHA256}",
+            "file": "firmware/c3_latest.bin"
+          }
+          EOF
+
+          git add firmware/c3_latest.bin firmware/c3_version.json
+          if git diff --cached --quiet; then
+            echo "No C3 firmware changes to commit."
+          else
+            git commit -m "C3 OTA firmware build ${SHORT_SHA}"
+            git push origin "HEAD:${GITHUB_REF_NAME}" || (git pull --rebase -X theirs origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}")
+          fi
+
+      - name: Queue Auto-OTA for ESP32-C3 via Hub (/cmdQueue)
+        if: success()
+        env:
+          SECRETS_H: ${{ secrets.SECRETS_H }}
+          FIREBASE_HOST_SECRET: ${{ secrets.FIREBASE_HOST }}
+          FIREBASE_AUTH_SECRET: ${{ secrets.FIREBASE_AUTH }}
+        run: |
+          if [ ! -s firmware/c3_latest.bin ]; then
+            echo "firmware/c3_latest.bin missing or empty; skipping C3 auto-OTA."
+            exit 0
+          fi
+
+          FB_HOST="${FIREBASE_HOST_SECRET}"
+          FB_AUTH="${FIREBASE_AUTH_SECRET}"
+          if [ -z "$FB_HOST" ] && [ -n "$SECRETS_H" ]; then
+            FB_HOST=$(printf '%s\n' "$SECRETS_H" | grep -m1 'FIREBASE_HOST_DEFAULT' | sed -E 's/.*"([^"]*)".*/\1/')
+          fi
+          if [ -z "$FB_AUTH" ] && [ -n "$SECRETS_H" ]; then
+            FB_AUTH=$(printf '%s\n' "$SECRETS_H" | grep -m1 'FIREBASE_AUTH_DEFAULT' | sed -E 's/.*"([^"]*)".*/\1/')
+          fi
+          FB_HOST=$(printf '%s' "$FB_HOST" | sed -E 's#^https?://##; s#/+$##')
+
+          if [ -z "$FB_HOST" ] || echo "$FB_HOST" | grep -qiE 'your-project|example|placeholder'; then
+            echo "No live Firebase host found in secrets; skipping C3 auto-OTA queue."
+            exit 0
+          fi
+
+          SHORT_SHA="${GITHUB_SHA::7}"
+          FW_VER=$(grep -m1 '#define C3_FW_VERSION' c3_node/c3_node.ino | sed -E 's/.*"([^"]+)".*/\1/')
+          FW_BLD=$(grep -m1 '#define C3_FW_BUILD' c3_node/c3_node.ino | awk '{print $3}')
+          FW_VER="${FW_VER:-unknown}"
+          FW_BLD="${FW_BLD:-0}"
+          CMD_ID="auto_c3_ota_${FW_BLD}_${SHORT_SHA}"
+          RAW_URL="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/firmware/c3_latest.bin"
+          NOW_MS=$(( $(date +%s) * 1000 ))
+
+          PAYLOAD=$(printf '{"id":"%s","action":"c3OtaUrl","url":"%s","targetBuild":%s,"version":"%s","source":"github_actions","ts":%s}' \
+            "$CMD_ID" "$RAW_URL" "$FW_BLD" "$FW_VER" "$NOW_MS")
+
+          TARGET_URL="https://${FB_HOST}/cmdQueue/${CMD_ID}.json"
+          if [ -n "$FB_AUTH" ]; then
+            TARGET_URL="${TARGET_URL}?auth=${FB_AUTH}"
+          fi
+
+          HTTP_CODE=$(curl -sS -o /tmp/c3_ota_fb_resp.txt -w "%{http_code}" -X PUT \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" "$TARGET_URL" || echo "000")
+          if [ "$HTTP_CODE" = "200" ]; then
+            echo "Queued C3 auto-OTA (${CMD_ID}) to Firebase /cmdQueue -> Hub will stream to C3 over ESP-NOW."
+          else
+            echo "::warning::C3 auto-OTA queue returned HTTP ${HTTP_CODE}: $(cat /tmp/c3_ota_fb_resp.txt 2>/dev/null)"
+          fi

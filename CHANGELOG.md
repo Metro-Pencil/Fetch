@@ -1,3 +1,11 @@
+## v3.26.1 (FW Build 35)
+- **Zero-Touch Cloud Auto-OTA for ESP32-C3 Super Mini**: Added `.github/workflows/build-c3.yml` to automatically compile `c3_node/c3_node.ino` on push, publish `firmware/c3_latest.bin`, and queue `action: "c3OtaUrl"` to Firebase `/cmdQueue`.
+- **Hub HTTPS→ESP-NOW Streamer**: Added `performC3OtaFromUrl()` and `c3OtaUrl` cloud command handling in `room_logger/room_logger.ino` so your main ESP32 pulls the C3 `.bin` over HTTPS and streams it directly over ESP-NOW into the C3 Super Mini (with build-number duplicate guard).
+
+## v3.26.0 (FW Build 34)
+- **ESP-NOW Hub on Room Logger (`/espnow`)**: Upgraded the main ESP32 Room Logger into an ESP-NOW Hub on its active Wi-Fi channel (`peer.channel = 0`). Includes auto-discovery of your ESP32-C3 Super Mini, NVS MAC persistence, live Ping + RTT, two-way messaging, and browser-to-C3 `.bin` OTA firmware streaming over ESP-NOW (CRC-16 verified 224-byte chunks with ACK/retry).
+- **ESP32-C3 Super Mini Receiver (`c3_node/c3_node.ino`)**: Added the companion auto-channel-sweeping ESP-NOW OTA receiver sketch (sweeps Wi-Fi channels 1–13 until it locks onto the Room Logger Hub automatically—no hardcoded MAC or channel required).
+
 ## v3.25.2 (FW Build 33)
 - **Critical Graph Load Fix**: Fixed `ReferenceError: lastDeviceStatus is not defined` in `cloud.js` (`renderStatusUi`) and `charts.js` (`redrawChart`), which was aborting `fetchReadings()` before any chart could render; replaced with `lastFetchedStatus`.
 - **Critical Battery Age Fix**: Fixed `ReferenceError: formatAge is not defined` in `updateBatteryKpis()`; now uses the dashboard's `timeAgo(...) + ' · ' + formatClock(...)` formatter.
