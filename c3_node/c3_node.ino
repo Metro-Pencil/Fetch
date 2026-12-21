@@ -44,7 +44,8 @@ struct __attribute__((packed)) EspNowPacket {
   uint8_t  data[OTA_CHUNK_MAX];
 };
 
-static uint16_t calcCrc16(const EspNowPacket& pkt) {
+static uint16_t calcCrc16(const void* pktPtr) {
+  const EspNowPacket& pkt = *reinterpret_cast<const EspNowPacket*>(pktPtr);
   uint16_t crc = 0xFFFF;
   const uint8_t* hdr = reinterpret_cast<const uint8_t*>(&pkt);
   for (int i = 0; i < 8; i++) {
@@ -88,7 +89,7 @@ static void addPeerOnCurrentChannel(const uint8_t* mac) {
   esp_now_add_peer(&peer);
 }
 
-static void sendPacket(const uint8_t* mac, EspNowPktType type, uint32_t seq, const void* payload = nullptr, uint16_t len = 0) {
+static void sendPacket(const uint8_t* mac, uint8_t type, uint32_t seq, const void* payload = nullptr, uint16_t len = 0) {
   if (!esp_now_is_peer_exist(mac)) addPeerOnCurrentChannel(mac);
   EspNowPacket out = {};
   out.magic = ESPNOW_MAGIC;
@@ -96,7 +97,7 @@ static void sendPacket(const uint8_t* mac, EspNowPktType type, uint32_t seq, con
   out.seq   = seq;
   out.len   = len > OTA_CHUNK_MAX ? OTA_CHUNK_MAX : len;
   if (payload && out.len > 0) memcpy(out.data, payload, out.len);
-  out.crc16 = calcCrc16(out);
+  out.crc16 = calcCrc16(&out);
   esp_now_send(mac, reinterpret_cast<const uint8_t*>(&out), 10 + out.len);
 }
 
@@ -122,8 +123,9 @@ static void espNowNodeHandleRx(const uint8_t* mac, const uint8_t* data, int len)
   rxReady = true;
 }
 
-static void handleIncomingPacket(const uint8_t* mac, const EspNowPacket& pkt) {
-  if (pkt.len > OTA_CHUNK_MAX || calcCrc16(pkt) != pkt.crc16) {
+static void handleIncomingPacket(const uint8_t* mac, const void* pktPtr) {
+  const EspNowPacket& pkt = *reinterpret_cast<const EspNowPacket*>(pktPtr);
+  if (pkt.len > OTA_CHUNK_MAX || calcCrc16(&pkt) != pkt.crc16) {
     sendPacket(mac, PKT_NACK, otaExpectedSeq);
     return;
   }
@@ -266,7 +268,7 @@ void loop() {
     memcpy(localMac, rxMac, 6);
     rxReady = false;
     interrupts();
-    handleIncomingPacket(localMac, localPkt);
+    handleIncomingPacket(localMac, &localPkt);
   }
 
   if (otaActive) {

@@ -289,7 +289,8 @@ struct __attribute__((packed)) EspNowPacket {
   uint8_t  data[OTA_CHUNK_MAX];
 };
 
-static uint16_t espNowCalcCrc16(const EspNowPacket& pkt) {
+static uint16_t espNowCalcCrc16(const void* pktPtr) {
+  const EspNowPacket& pkt = *reinterpret_cast<const EspNowPacket*>(pktPtr);
   uint16_t crc = 0xFFFF;
   const uint8_t* hdr = reinterpret_cast<const uint8_t*>(&pkt);
   for (int i = 0; i < 8; i++) {
@@ -371,19 +372,19 @@ static bool espNowSetPeerMac(const uint8_t mac[6], bool persistNvs) {
   return true;
 }
 
-static void espNowSendRaw(const uint8_t* mac, EspNowPktType type, uint32_t seq, const void* payload, uint16_t len) {
+static void espNowSendRaw(const uint8_t* mac, uint8_t type, uint32_t seq, const void* payload, uint16_t len) {
   EspNowPacket pkt = {};
   pkt.magic = ESPNOW_MAGIC;
   pkt.type  = (uint8_t)type;
   pkt.seq   = seq;
   pkt.len   = len > OTA_CHUNK_MAX ? OTA_CHUNK_MAX : len;
   if (payload && pkt.len > 0) memcpy(pkt.data, payload, pkt.len);
-  pkt.crc16 = espNowCalcCrc16(pkt);
+  pkt.crc16 = espNowCalcCrc16(&pkt);
   esp_now_send(mac, reinterpret_cast<const uint8_t*>(&pkt), 10 + pkt.len);
 }
 
-static bool espNowSendAndWait(EspNowPktType type, uint32_t seq, const void* payload, uint16_t len,
-                              EspNowPktType expectType, int maxRetries = 8, uint32_t waitMs = 350) {
+static bool espNowSendAndWait(uint8_t type, uint32_t seq, const void* payload, uint16_t len,
+                              uint8_t expectType, int maxRetries = 8, uint32_t waitMs = 350) {
   if (!espNowHubReady || !espNowHasPeer) return false;
   EspNowPacket pkt = {};
   pkt.magic = ESPNOW_MAGIC;
@@ -391,7 +392,7 @@ static bool espNowSendAndWait(EspNowPktType type, uint32_t seq, const void* payl
   pkt.seq   = seq;
   pkt.len   = len > OTA_CHUNK_MAX ? OTA_CHUNK_MAX : len;
   if (payload && pkt.len > 0) memcpy(pkt.data, payload, pkt.len);
-  pkt.crc16 = espNowCalcCrc16(pkt);
+  pkt.crc16 = espNowCalcCrc16(&pkt);
 
   for (int attempt = 1; attempt <= maxRetries; attempt++) {
     espNowAckReady = false;
@@ -441,7 +442,7 @@ static void espNowHubHandleRx(const uint8_t* mac, const uint8_t* data, int len) 
   if (data[0] != ESPNOW_MAGIC) return;
   EspNowPacket pkt = {};
   memcpy(&pkt, data, len);
-  if (pkt.len > OTA_CHUNK_MAX || espNowCalcCrc16(pkt) != pkt.crc16) return;
+  if (pkt.len > OTA_CHUNK_MAX || espNowCalcCrc16(&pkt) != pkt.crc16) return;
 
   if (pkt.type == PKT_HELLO) {
     memcpy(espNowHelloMac, mac, 6);
