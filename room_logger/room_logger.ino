@@ -400,7 +400,8 @@ static bool espNowSendAndWait(uint8_t type, uint32_t seq, const void* payload, u
     unsigned long t0 = millis();
     while (millis() - t0 < waitMs) {
       if (espNowAckReady) {
-        if (espNowAckType == (uint8_t)expectType && (expectType != PKT_ACK || espNowAckSeq == seq)) {
+        bool seqOk = (expectType != PKT_ACK) || (type == PKT_OTA_BEGIN ? (espNowAckSeq == 0 || espNowAckSeq == seq) : (espNowAckSeq == seq));
+        if (espNowAckType == (uint8_t)expectType && seqOk) {
           espNowLastSeenMs = millis();
           return true;
         }
@@ -561,6 +562,7 @@ static const char* espNowPage = R"rawliteral(<!DOCTYPE html>
   <div class='row'><span>C3 Firmware</span><b id='c3Fw'>—</b></div>
   <div class='row'><span>Last Seen</span><b id='c3Seen'>—</b></div>
   <div class='row'><span>Last Message</span><b id='c3Msg'>—</b></div>
+  <div class='row'><span>Last C3 OTA</span><b id='c3Ota'>—</b></div>
   <small>Power on your ESP32-C3 Super Mini with <code>c3_node.ino</code> and it will auto-pair within ~2 seconds.</small>
 </div>
 <div class='card'>
@@ -606,6 +608,7 @@ async function refresh(){
     document.getElementById('c3Fw').textContent = s.peerFw || '—';
     document.getElementById('c3Seen').textContent = s.seenAgoSec >= 0 ? (s.seenAgoSec + 's ago') : 'never';
     document.getElementById('c3Msg').textContent = s.lastMsg || '—';
+    document.getElementById('c3Ota').textContent = s.otaStatus || '—';
     if (s.hasPeer && !document.getElementById('macIn').value) document.getElementById('macIn').value = s.peerMac;
   } catch(e){}
 }
@@ -2165,8 +2168,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.26.2"
-#define FW_BUILD   36
+#define FW_VERSION "3.27.1"
+#define FW_BUILD   37
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -4202,6 +4205,7 @@ static bool performC3OtaFromUrl(const String& url, String& errOut) {
         if (totalLen <= 0) {
           errOut = "Unknown/empty Content-Length";
         } else {
+          espNowOtaStatusMsg = "Streaming " + String(totalLen / 1024) + " KB to C3...";
           Serial.printf("[C3 Cloud OTA] Streaming %d bytes from %s -> C3 %s\n",
                         totalLen, url.c_str(), espNowFormatMac(espNowPeerMac).c_str());
           espNowOtaActive = true;
@@ -4253,6 +4257,7 @@ static bool performC3OtaFromUrl(const String& url, String& errOut) {
             if (!espNowOtaFailed && remaining == 0) {
               if (espNowSendAndWait(PKT_OTA_END, espNowOtaSeq, nullptr, 0, PKT_ACK, 8, 2000)) {
                 ok = true;
+                espNowOtaStatusMsg = "Cloud OTA complete (" + String(espNowOtaSentBytes / 1024) + " KB) -- C3 rebooting!";
                 Serial.printf("[C3 Cloud OTA] Complete! Sent %lu bytes in %lu chunks.\n",
                               (unsigned long)espNowOtaSentBytes, (unsigned long)espNowOtaSeq);
               } else {
@@ -4269,6 +4274,7 @@ static bool performC3OtaFromUrl(const String& url, String& errOut) {
     }
   }
 
+  if (!ok && errOut.length()) espNowOtaStatusMsg = "Cloud OTA failed: " + errOut;
   if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
   return ok;
 }
@@ -4297,7 +4303,7 @@ void executeFirebaseCommand(const String& body, const String& fbHost, const Stri
   Serial.println("[CloudCmd] Executing action=" + action + " id=" + lastProcessedCmdId);
 
   // Fast local commands share ONE keep-alive TLS socket for DELETE /cmd.json + PUT /status.json!
-  bool isSlowCmd = (action == "otaUrl" || action == "refreshRollup" || action == "recomputeAnalytics" || action == "matchUnindexed" || action == "runChaosTest" || action == "formatFs" || action == "setFirebaseConfig");
+  bool isSlowCmd = (action == "otaUrl" || action == "c3OtaUrl" || action == "refreshRollup" || action == "recomputeAnalytics" || action == "matchUnindexed" || action == "runChaosTest" || action == "formatFs" || action == "setFirebaseConfig");
   int delCode = -1;
   bool fastKeepAliveActive = false;
   WiFiClientSecure fastClient;
@@ -4344,6 +4350,7 @@ void executeFirebaseCommand(const String& body, const String& fbHost, const Stri
 
   auto finishAck = [&]() {
     if (fastKeepAliveActive) {
+      fastKeepAliveActive = false;
       bool ok = publishStatusUsingClient(fastClient, fastHttp, fbHost, fbAuth);
       fastClient.stop();
       if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
@@ -7836,7 +7843,7 @@ void setup() {
                ",\"peerMac\":\"" + (espNowHasPeer ? espNowFormatMac(espNowPeerMac) : String("")) +
                "\",\"peerFw\":\"" + jsonEscape(espNowPeerFw) +
                "\",\"lastMsg\":\"" + jsonEscape(espNowLastMsg) +
-               "\",\"seenAgoSec\":" + String(seenAgo) + "}";
+               "\",\"otaStatus\":\"" + jsonEscape(espNowOtaStatusMsg) + "\",\"seenAgoSec\":" + String(seenAgo) + "}";
     server.sendHeader("Cache-Control", "no-store, must-revalidate");
     server.send(200, "application/json", j);
   });

@@ -1,3 +1,7 @@
+## v3.27.1 (FW Build 37 — Fix C3 ESP-NOW OTA Handshake)
+- **Fix `PKT_OTA_BEGIN` ACK Sequence Mismatch (`room_logger.ino` Build 37)**: `espNowSendAndWait()` previously required `espNowAckSeq == totalLen` on `PKT_OTA_BEGIN`, while the C3 replies `PKT_ACK` with `seq = 0`, causing every ESP-NOW OTA to time out at `OTA_BEGIN`. Now accepts `seq == 0` or `seq == totalLen` so existing C3 `1.2.0#2` nodes upgrade over ESP-NOW cleanly.
+- **Fix `c3OtaUrl` `isSlowCmd` & Live Status**: Added `c3OtaUrl` to `isSlowCmd` (preventing double `tlsMutex` release) and added a **Last C3 OTA** status row to `/espnow`.
+
 ## v3.27.0 (C3 Super Mini Standalone Portal v2.0.0 #5 + Dashboard C3 Links)
 - **Shared `secrets.h` for ESP32-C3 (`build-c3.yml` + `c3_node.ino` v2.0.0 #5)**: Injects your existing GitHub `SECRETS_H` into `c3_node` during CI builds so the C3 inherits all saved Wi-Fi networks, static IP presets, and Firebase host/auth automatically.
 - **Standalone C3 Local Website (`http://<c3-ip>/` & `http://c3mini.local/`)**:
