@@ -23,10 +23,57 @@
     ['update', 'OTA Update', 'Flash compiled .bin from URL or manual upload'],
     ['health', 'Device Health', 'Firebase, RTC, DHT22, and active power mode status'],
     ['telemetry', 'Battery & WiFi Telemetry', 'Start voltage, uptime, crash log & WiFi connect tracker'],
+    ['espnow', 'ESP-NOW Hub', 'Pair C3 Super Mini, Blue LED, Pin Test & ESP-NOW OTA'],
   ];
 
   function isSafeHostOrIp(v){
     return typeof v === 'string' && /^[0-9a-zA-Z.:-]+$/.test(v);
+  }
+
+
+  const C3_DEVICE_PAGES = [
+    ['', 'C3 Home & Controls', 'Website home, Blue LED toggle & 3.3V multimeter pin tester'],
+    ['wifi', 'C3 WiFi Settings', 'View, add & remove saved Wi-Fi networks on the C3'],
+    ['update', 'C3 Direct OTA Upload', 'Upload .bin directly to C3 (no ESP Hub needed)'],
+    ['firebase', 'C3 Firebase & Presets', 'Firebase RTDB host, device name & CPU power preset'],
+  ];
+
+  function renderC3StatusUi(c3){
+    const sec = document.getElementById('c3-dash-section');
+    const badge = document.getElementById('c3-status-badge');
+    const links = document.getElementById('c3-dash-links');
+    if (!sec || !badge || !links) return;
+    if (!c3 || !isSafeHostOrIp(c3.ip) || c3.ip === '0.0.0.0'){
+      sec.style.display = 'none';
+      return;
+    }
+    sec.style.display = '';
+    const lastSeenSec = Number(c3.lastSeen || 0);
+    const ageMs = lastSeenSec > 1e9 ? Math.max(0, Date.now() - lastSeenSec * 1000) : Infinity;
+    const online = ageMs <= 3 * 60 * 1000;
+    const cls = online ? 'ok' : 'warn';
+    const fwTxt = c3.fwVersion ? ('v' + c3.fwVersion + (c3.fwBuild ? ('#' + c3.fwBuild) : '')) : '';
+    badge.innerHTML = '<span class="status-pill ' + cls + '" style="margin-left:0;">' + (online ? 'ONLINE' : 'LAST SEEN') + '</span> ' +
+      '<a href="http://' + encodeURI(c3.ip) + '/" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:underline;font-weight:600;">http://' + escapeHtml(c3.ip) + '/</a>' +
+      (c3.ssid ? (' · ' + escapeHtml(c3.ssid)) : '') +
+      (fwTxt ? (' · ' + escapeHtml(fwTxt)) : '');
+    links.innerHTML = C3_DEVICE_PAGES.map(function(p){
+      return '<a class="link-tile" href="http://' + encodeURI(c3.ip) + '/' + p[0] + '" target="_blank" rel="noopener">' +
+        '<div class="link-tile-name">' + escapeHtml(p[1]) + '</div>' +
+        '<div class="link-tile-desc">' + escapeHtml(p[2]) + '</div>' +
+        '</a>';
+    }).join('');
+  }
+
+  async function fetchC3Status(){
+    const host = getHost();
+    if (!host) return;
+    try {
+      const res = await fetch(appendAuthParam('https://' + host + '/c3Status.json'), { cache: 'no-store' });
+      if (!res.ok) return;
+      const c3 = await res.json();
+      renderC3StatusUi(c3);
+    } catch(e){}
   }
 
   function renderDeviceLinks(ip){
@@ -1581,6 +1628,7 @@
   }
 
   async function fetchStatus(){
+    fetchC3Status();
     const host = getHost();
     const dashMsg = document.getElementById('dash-msg');
     if (!host){

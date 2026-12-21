@@ -135,6 +135,9 @@
     const inoBadge = job.inoChanged === true
       ? '<span class="status-pill warn">room_logger.ino CHANGED</span>'
       : (job.inoChanged === false ? '<span class="status-pill ok">room_logger.ino UNCHANGED</span>' : '<span class="minimal-pill-hint">Firmware check pending</span>');
+    const c3Badge = job.c3InoChanged === true
+      ? ' <span class="status-pill warn">c3_node.ino CHANGED</span>'
+      : '';
 
     let actionHtml = '<span class="minimal-pill-hint">Waiting for status…</span>';
     if (job.actionRun && job.actionRun.head_sha === job.commitSha){
@@ -161,16 +164,79 @@
       : '';
 
     const whenStr = job.updatedAt ? new Date(job.updatedAt).toLocaleTimeString() : '—';
+    let c3ActionHtml = '';
+    if (job.c3ActionRun && job.c3ActionRun.head_sha === job.commitSha){
+      const cr = job.c3ActionRun;
+      const ccls = cr.conclusion === 'success' ? 'ok' : ((cr.conclusion === 'failure' || cr.conclusion === 'cancelled' || cr.conclusion === 'timed_out') ? 'err' : 'warn');
+      const cst = cr.conclusion ? (cr.status + ' · ' + cr.conclusion.toUpperCase()) : String(cr.status || 'queued').toUpperCase();
+      c3ActionHtml = '<div style="margin-top:6px;font-size:12px;"><b>C3 Actions:</b> ' +
+        '<span class="status-pill ' + ccls + '">' + escapeHtml(cst) + '</span> ' +
+        (cr.html_url ? ('<a href="' + escapeHtml(cr.html_url) + '" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:underline;">Open C3 Action</a>') : '') +
+        (job.c3OtaAutoQueued ? ' <span class="status-pill ok">C3 OTA QUEUED VIA HUB</span>' : '') +
+        (cr.errorDetail ? ('<div class="hw-ev-cause" style="color:var(--err,#f87171);margin-top:4px;">' + escapeHtml(cr.errorDetail) + '</div>') : '') +
+        '</div>';
+    } else if (job.c3InoChanged === true && job.stage === 'done'){
+      c3ActionHtml = '<div style="margin-top:6px;font-size:12px;"><b>C3 Actions:</b> <span class="status-pill warn">QUEUED</span> <span class="minimal-pill-hint">Waiting for C3 firmware build…</span></div>';
+    }
+    const c3PushBtn = job.repo
+      ? '<div style="margin-top:8px;"><button type="button" class="btn-secondary" style="font-size:11px;padding:4px 10px;" onclick="window.queueC3CloudOta && window.queueC3CloudOta()">Push Latest C3 Firmware (Cloud OTA)</button></div>'
+      : '';
+
     box.innerHTML =
       '<div class="hw-ev-row">' +
         '<div class="hw-ev-head"><span class="hw-ev-dev">' + escapeHtml(job.version ? ('v' + job.version) : (job.fileName || 'Deploy')) + '</span>' +
-        inoBadge +
+        inoBadge + c3Badge +
         '<span class="hw-ev-time">' + escapeHtml(whenStr) + '</span></div>' +
         '<div class="hw-ev-cause">' + escapeHtml(job.message || '') + (job.commitSha ? (' · Commit <code>' + escapeHtml(job.commitSha.slice(0, 7)) + '</code>') : '') + '</div>' +
         checksHtml + errHtml +
         '<div style="margin-top:8px;font-size:12px;"><b>Actions Tab:</b> ' + actionHtml + '</div>' +
+        c3ActionHtml + c3PushBtn +
       '</div>';
   }
+
+  async function queueC3OtaCommand(job, manual){
+    const host = (typeof getHost === 'function') ? getHost() : '';
+    if (!host || typeof appendAuthParam !== 'function'){
+      if (manual && typeof showToast === 'function') showToast('Configure Firebase host first');
+      return false;
+    }
+    const cfg = getGhConfig();
+    const repo = (job && job.repo) || cfg.repo;
+    const branch = (job && job.branch) || cfg.branch || 'main';
+    if (!repo){
+      if (manual && typeof showToast === 'function') showToast('Configure GitHub repo first');
+      return false;
+    }
+    const rawUrl = 'https://raw.githubusercontent.com/' + repo + '/' + branch + '/firmware/c3_latest.bin';
+    let targetBuild = 0, version = '';
+    try {
+      const vr = await fetch('https://raw.githubusercontent.com/' + repo + '/' + branch + '/firmware/c3_version.json?_=' + Date.now(), { cache: 'no-store' });
+      if (vr.ok){
+        const vj = await vr.json();
+        targetBuild = Number(vj.build || 0);
+        version = String(vj.version || '');
+      }
+    } catch(e){}
+    const cmdId = 'auto_c3_ota_pwa_' + (targetBuild || 'latest') + '_' + String(Date.now()).slice(-6);
+    const payload = { id: cmdId, action: 'c3OtaUrl', url: rawUrl, targetBuild, version, source: manual ? 'pwa_manual_c3_ota' : 'pwa_auto_c3_ota', ts: Date.now() };
+    try {
+      const r = await fetch(appendAuthParam('https://' + host + '/cmdQueue/' + encodeURIComponent(cmdId) + '.json'), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (r.ok){
+        if (job){ job.c3OtaAutoQueued = true; saveJob(job); renderDeployStatus(job); }
+        if (typeof showToast === 'function') showToast('C3 Cloud OTA queued (Build ' + (targetBuild || '?') + ') — Hub is streaming to C3!');
+        return true;
+      }
+      if (manual && typeof showToast === 'function') showToast('Failed to queue C3 OTA (HTTP ' + r.status + ')');
+    } catch(e){
+      if (manual && typeof showToast === 'function') showToast('C3 OTA queue error: ' + e.message);
+    }
+    return false;
+  }
+  window.queueC3CloudOta = function(){ return queueC3OtaCommand(loadJob(), true); };
 
   async function pollDeployActions(manual){
     const job = loadJob();
@@ -186,7 +252,9 @@
       if (!res.ok) throw new Error('Actions API HTTP ' + res.status);
       const data = await res.json();
       const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
-      const match = runs.find(r => r.head_sha === job.commitSha) || null;
+      const isC3Run = r => (String(r.name || '').toLowerCase().includes('c3') || String(r.path || '').toLowerCase().includes('build-c3'));
+      const match = runs.find(r => r.head_sha === job.commitSha && !isC3Run(r)) || null;
+      const c3Match = runs.find(r => r.head_sha === job.commitSha && isC3Run(r)) || null;
       if (match){
         let errorDetail = '';
         if (match.conclusion && match.conclusion !== 'success' && cfg.pat){
@@ -233,11 +301,40 @@
             }).catch(() => {});
           }
         }
+      }
+      if (c3Match){
+        let c3Err = '';
+        if (c3Match.conclusion && c3Match.conclusion !== 'success' && cfg.pat){
+          try {
+            const jr = await ghFetchRetry(c3Match.jobs_url, { headers: ghHeaders(cfg.pat), cache: 'no-store' }, 'C3 Jobs API');
+            if (jr.ok){
+              const jd = await jr.json();
+              const badJob = (jd.jobs || []).find(j => j.conclusion && j.conclusion !== 'success');
+              if (badJob){
+                const badStep = (badJob.steps || []).find(s => s.conclusion && s.conclusion !== 'success');
+                c3Err = badJob.name + (badStep ? (' → failed at "' + badStep.name + '"') : ' failed');
+              }
+            }
+          } catch(e){}
+        }
+        job.c3ActionRun = {
+          id: c3Match.id, name: c3Match.name, status: c3Match.status,
+          conclusion: c3Match.conclusion, html_url: c3Match.html_url,
+          head_sha: c3Match.head_sha, errorDetail: c3Err
+        };
+        const hubDoneOrSkipped = (job.inoChanged !== true) || (match && match.status === 'completed');
+        if (c3Match.status === 'completed' && c3Match.conclusion === 'success' && !job.c3OtaAutoQueued && hubDoneOrSkipped){
+          await queueC3OtaCommand(job, false);
+        }
+      }
+      if (match || c3Match){
         job.updatedAt = Date.now();
         saveJob(job);
         renderDeployStatus(job);
-        if (match.status === 'completed' && pollTimer){ clearInterval(pollTimer); pollTimer = null; }
-      } else if (job.inoChanged === false){
+        const hubDone = (job.inoChanged !== true) || (match && match.status === 'completed');
+        const c3Done  = (job.c3InoChanged !== true) || (c3Match && c3Match.status === 'completed');
+        if (hubDone && c3Done && pollTimer){ clearInterval(pollTimer); pollTimer = null; }
+      } else if (job.inoChanged === false && job.c3InoChanged !== true){
         if (pollTimer){ clearInterval(pollTimer); pollTimer = null; }
         renderDeployStatus(job);
       }
@@ -396,6 +493,10 @@
       if (byPath['room_logger/room_logger.ino']){
         const liveInoSha = remoteTreeMap['room_logger/room_logger.ino'];
         job.inoChanged = liveInoSha ? (liveInoSha !== byPath['room_logger/room_logger.ino'].gitSha) : true;
+      }
+      if (byPath['c3_node/c3_node.ino']){
+        const liveC3Sha = remoteTreeMap['c3_node/c3_node.ino'];
+        job.c3InoChanged = liveC3Sha ? (liveC3Sha !== byPath['c3_node/c3_node.ino'].gitSha) : true;
       }
 
       const filesToUpload = files.filter(f => {

@@ -45,6 +45,17 @@ jobs:
           arduino-cli core update-index
           arduino-cli core install "esp32:esp32@${ESP32_CORE_VERSION}"
 
+      - name: Inject secrets.h from GitHub Secret
+        env:
+          SECRETS_H: ${{ secrets.SECRETS_H }}
+        run: |
+          if [ -n "$SECRETS_H" ]; then
+            printf '%s\n' "$SECRETS_H" > ./c3_node/secrets.h
+            echo "Injected secrets.h into ./c3_node/secrets.h"
+          else
+            echo "No SECRETS_H secret found; compiling c3_node with fallback defaults."
+          fi
+
       - name: Compile ESP32-C3 Super Mini binary (Minimal SPIFFS 1.9MB OTA)
         run: |
           arduino-cli compile \
@@ -52,6 +63,10 @@ jobs:
             --output-dir build_c3 \
             ./c3_node
           ls -lh build_c3/c3_node.ino.bin
+
+      - name: Always clean up c3_node/secrets.h
+        if: always()
+        run: rm -f ./c3_node/secrets.h
 
       - name: Upload C3 .bin workflow artifact
         uses: actions/upload-artifact@v4

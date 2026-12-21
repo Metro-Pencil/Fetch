@@ -1,3 +1,16 @@
+## v3.27.0 (C3 Super Mini Standalone Portal v2.0.0 #5 + Dashboard C3 Links)
+- **Shared `secrets.h` for ESP32-C3 (`build-c3.yml` + `c3_node.ino` v2.0.0 #5)**: Injects your existing GitHub `SECRETS_H` into `c3_node` during CI builds so the C3 inherits all saved Wi-Fi networks, static IP presets, and Firebase host/auth automatically.
+- **Standalone C3 Local Website (`http://<c3-ip>/` & `http://c3mini.local/`)**:
+  - `/` — Live status, persistent Blue LED toggle, and 3.3V multimeter pin tester (`GPIO 0–10, 20, 21`).
+  - `/wifi` — View, add, and remove saved Wi-Fi networks (persisted in LittleFS).
+  - `/update` — Direct `.bin` OTA upload (no ESP Hub needed) + Flash from HTTPS URL.
+  - `/firebase` — Edit Firebase host/auth, device name, and CPU power preset (`Normal 160MHz` / `Low 80MHz`).
+- **Firebase `/c3Status.json` + Dashboard App Integration (`cloud.js`, `index.html`)**: C3 publishes its live website URL, IP, SSID, RSSI, and firmware version to Firebase every 60s, displayed as clickable portal tiles inside the Dashboard's Local Device Portal card.
+
+## v3.26.3 (Dashboard + C3 Build 4)
+- **PWA-Side C3 Cloud Auto-OTA (`deploy.js`)**: One-Click Deployer now tracks `c3_node/c3_node.ino` and the `Build ESP32-C3 Super Mini firmware` workflow alongside the main Hub workflow, automatically queuing `action: "c3OtaUrl"` to Firebase `/cmdQueue` via your dashboard's Firebase connection (no GitHub Secrets required), plus a manual **Push Latest C3 Firmware (Cloud OTA)** button.
+- **Hub Firmware Untouched**: `room_logger/room_logger.ino` stays at Build 36 so the Hub does not reboot while updating the C3.
+
 ## v3.26.2 (FW Build 36 / C3 Build 3)
 - **ESP32-C3 Blue LED Toggle (`/espnow`)**: Added a persistent Blue LED ON/OFF button on `/espnow` that keeps the C3 Super Mini onboard blue LED (GPIO 8) glowing until turned off.
 - **ESP32-C3 Multimeter Pin Tester (`/espnow` + `c3_node.ino` v1.3.0)**: Added **All Pins 3.3V (HIGH)** and **All Pins 0V (LOW)** buttons driving all 13 exposed C3 Super Mini GPIOs (`0–10, 20, 21`) to verify soldered header pins with a multimeter.
