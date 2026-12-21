@@ -1,3 +1,7 @@
+## v3.26.2 (FW Build 36 / C3 Build 3)
+- **ESP32-C3 Blue LED Toggle (`/espnow`)**: Added a persistent Blue LED ON/OFF button on `/espnow` that keeps the C3 Super Mini onboard blue LED (GPIO 8) glowing until turned off.
+- **ESP32-C3 Multimeter Pin Tester (`/espnow` + `c3_node.ino` v1.3.0)**: Added **All Pins 3.3V (HIGH)** and **All Pins 0V (LOW)** buttons driving all 13 exposed C3 Super Mini GPIOs (`0–10, 20, 21`) to verify soldered header pins with a multimeter.
+
 ## v3.26.1 (FW Build 35)
 - **Zero-Touch Cloud Auto-OTA for ESP32-C3 Super Mini**: Added `.github/workflows/build-c3.yml` to automatically compile `c3_node/c3_node.ino` on push, publish `firmware/c3_latest.bin`, and queue `action: "c3OtaUrl"` to Firebase `/cmdQueue`.
 - **Hub HTTPS→ESP-NOW Streamer**: Added `performC3OtaFromUrl()` and `c3OtaUrl` cloud command handling in `room_logger/room_logger.ino` so your main ESP32 pulls the C3 `.bin` over HTTPS and streams it directly over ESP-NOW into the C3 Super Mini (with build-number duplicate guard).

@@ -571,6 +571,16 @@ static const char* espNowPage = R"rawliteral(<!DOCTYPE html>
   <pre id='linkOut'>Ready.</pre>
 </div>
 <div class='card'>
+  <b>C3 Controls &amp; Multimeter Pin Test</b>
+  <div style='display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;'>
+    <button id='ledBtn' onclick='toggleLed()' style='background:#475569;'>Blue LED: OFF</button>
+    <button id='pinsHiBtn' onclick='setPins(true)' style='background:#059669;'>All Pins 3.3V (HIGH)</button>
+    <button id='pinsLoBtn' onclick='setPins(false)' style='background:#dc2626;'>All Pins 0V (LOW)</button>
+  </div>
+  <small>Drives all 13 C3 Super Mini GPIOs (0&ndash;10, 20, 21) to ~3.3V so you can check every solder joint with a multimeter (black probe on GND). GPIO 8 is the active-LOW blue LED (~0V when LED ON, ~3.3V when LED OFF).</small>
+  <pre id='hwOut'>Ready.</pre>
+</div>
+<div class='card'>
   <b>Send Message over ESP-NOW</b>
   <input type='text' id='msgIn' placeholder='Hello C3!'>
   <button onclick='sendMsg()'>Send</button>
@@ -611,10 +621,34 @@ async function pingC3(){
   document.getElementById('linkOut').textContent = await r.text();
   refresh();
 }
+let c3LedOn = false;
+function syncHwUi(txt){
+  if (!txt) return;
+  if (txt.includes('LED:ON')) c3LedOn = true;
+  else if (txt.includes('LED:OFF')) c3LedOn = false;
+  const b = document.getElementById('ledBtn');
+  if (b) {
+    b.textContent = c3LedOn ? 'Blue LED: ON (Tap to turn OFF)' : 'Blue LED: OFF (Tap to turn ON)';
+    b.style.background = c3LedOn ? '#2563eb' : '#475569';
+  }
+}
+async function sendHwCmd(cmd){
+  const out = document.getElementById('hwOut');
+  out.textContent = 'Sending ' + cmd + '...';
+  const r = await fetch('/espnow-msg?t=' + encodeURIComponent(cmd));
+  const txt = await r.text();
+  out.textContent = txt;
+  syncHwUi(txt);
+  refresh();
+}
+function toggleLed(){ sendHwCmd(c3LedOn ? 'LED:OFF' : 'LED:ON'); }
+function setPins(high){ sendHwCmd(high ? 'PINS:HIGH' : 'PINS:LOW'); }
 async function sendMsg(){
   const t = document.getElementById('msgIn').value;
   const r = await fetch('/espnow-msg?t=' + encodeURIComponent(t));
-  document.getElementById('msgOut').textContent = await r.text();
+  const txt = await r.text();
+  document.getElementById('msgOut').textContent = txt;
+  syncHwUi(txt);
   refresh();
 }
 document.getElementById('otaForm').onsubmit = async (e) => {
@@ -2131,8 +2165,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.26.1"
-#define FW_BUILD   35
+#define FW_VERSION "3.26.2"
+#define FW_BUILD   36
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;

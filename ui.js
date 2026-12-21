@@ -1,4 +1,4 @@
-  const APP_VERSION = '3.26.1';
+  const APP_VERSION = '3.26.2';
   document.getElementById('version-badge').textContent = 'v' + APP_VERSION;
 
   const VIEW_ORDER = ['dashboard', 'graphs', 'controls', 'system'];
@@ -55,7 +55,7 @@
   }
 
   
-// v3.26.1 Global persistent button spinner + inline confirmation (survives tab switches & re-renders)
+// v3.26.2 Global persistent button spinner + inline confirmation (survives tab switches & re-renders)
 window._btnJobs = window._btnJobs || {};
 
 function applyBtnJobVisual(el, job){
