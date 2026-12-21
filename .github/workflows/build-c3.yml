@@ -159,6 +159,14 @@ jobs:
             TARGET_URL="${TARGET_URL}?auth=${FB_AUTH}"
           fi
 
+          # 1) Direct C3 Wi-Fi command path (/c3Cmd.json) so C3 pulls directly from GitHub without Hub
+          C3_DIRECT_URL="https://${FB_HOST}/c3Cmd.json"
+          if [ -n "$FB_AUTH" ]; then
+            C3_DIRECT_URL="${C3_DIRECT_URL}?auth=${FB_AUTH}"
+          fi
+          curl -sS -o /dev/null -X PUT -H "Content-Type: application/json" -d "$PAYLOAD" "$C3_DIRECT_URL" || true
+
+          # 2) Legacy Hub relay path (/cmdQueue) for older 1.2.0 nodes
           HTTP_CODE=$(curl -sS -o /tmp/c3_ota_fb_resp.txt -w "%{http_code}" -X PUT \
             -H "Content-Type: application/json" \
             -d "$PAYLOAD" "$TARGET_URL" || echo "000")

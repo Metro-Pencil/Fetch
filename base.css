@@ -368,7 +368,7 @@
   }
 
 
-/* v3.27.1 Global persistent button spinner & inline confirmation */
+/* v3.28.0 Global persistent button spinner & inline confirmation */
 @keyframes btnSpinRot { to { transform: rotate(360deg); } }
 .btn-spin {
   display: inline-block;

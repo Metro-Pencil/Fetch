@@ -220,6 +220,12 @@
     const cmdId = 'auto_c3_ota_pwa_' + (targetBuild || 'latest') + '_' + String(Date.now()).slice(-6);
     const payload = { id: cmdId, action: 'c3OtaUrl', url: rawUrl, targetBuild, version, source: manual ? 'pwa_manual_c3_ota' : 'pwa_auto_c3_ota', ts: Date.now() };
     try {
+      // Direct C3 Wi-Fi pull (/c3Cmd.json) + Hub relay fallback (/cmdQueue)
+      fetch(appendAuthParam('https://' + host + '/c3Cmd.json'), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }).catch(() => {});
       const r = await fetch(appendAuthParam('https://' + host + '/cmdQueue/' + encodeURIComponent(cmdId) + '.json'), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },

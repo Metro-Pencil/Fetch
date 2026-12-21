@@ -56,9 +56,9 @@
   };
 #endif
 
-#define C3_FW_VERSION "2.0.0"
-#define C3_FW_BUILD   5
-#define FW_NAME       C3_FW_VERSION "#5"
+#define C3_FW_VERSION "2.1.0"
+#define C3_FW_BUILD   6
+#define FW_NAME       C3_FW_VERSION "#6"
 #define LED_PIN       8         // ESP32-C3 Super Mini onboard blue LED (active LOW)
 #define ESPNOW_MAGIC  0xE5
 #define OTA_CHUNK_MAX 224
@@ -112,6 +112,17 @@ static String currentFirebaseAuth = FIREBASE_AUTH_DEFAULT;
 static String currentDeviceName   = "ESP32-C3 Super Mini";
 static String currentPowerPreset  = "normal"; // "normal" (160MHz) or "low" (80MHz)
 static String preferredSsid       = "";
+static String currentGhRepo       = "metro-pencil/Fetch";
+static String currentGhBranch     = "main";
+
+// Direct Wi-Fi Cloud OTA state (published live to /c3Status.json)
+static String otaState            = "idle"; // idle | checking | downloading | flashing | ok | error
+static int    otaPct              = 0;
+static String otaMsg              = "Up to date (auto-checks GitHub every 10 min)";
+static int    otaTargetBuild      = 0;
+static unsigned long lastGhCheckMs   = 0;
+static unsigned long lastCmdPollMs   = 0;
+static bool          bootGhChecked   = false;
 
 static bool   ledUserOn   = false;
 static bool   pinTestHigh = false;
@@ -233,6 +244,8 @@ static void loadSettings() {
   currentDeviceName  = prefs.getString("devName", "ESP32-C3 Super Mini");
   currentPowerPreset = prefs.getString("pwrMode", "normal");
   preferredSsid      = prefs.getString("prefSsid", "");
+  currentGhRepo      = prefs.getString("ghRepo", "metro-pencil/Fetch");
+  currentGhBranch    = prefs.getString("ghBranch", "main");
   prefs.end();
   currentFirebaseHost = cleanHost(currentFirebaseHost);
   applyPowerPreset(currentPowerPreset);
@@ -245,6 +258,8 @@ static void saveSettings() {
   prefs.putString("devName", currentDeviceName);
   prefs.putString("pwrMode", currentPowerPreset);
   prefs.putString("prefSsid", preferredSsid);
+  prefs.putString("ghRepo", currentGhRepo);
+  prefs.putString("ghBranch", currentGhBranch);
   prefs.end();
 }
 
@@ -371,6 +386,11 @@ static bool publishC3StatusToFirebase() {
   json += "\"pinTestHigh\":" + String(pinTestHigh ? "true" : "false") + ",";
   json += "\"powerPreset\":\"" + jsonEsc(currentPowerPreset) + "\",";
   json += "\"heap\":" + String(ESP.getFreeHeap()) + ",";
+  json += "\"otaState\":\"" + jsonEsc(otaState) + "\",";
+  json += "\"otaPct\":" + String(otaPct) + ",";
+  json += "\"otaMsg\":\"" + jsonEsc(otaMsg) + "\",";
+  json += "\"otaTargetBuild\":" + String(otaTargetBuild) + ",";
+  json += "\"ghRepo\":\"" + jsonEsc(currentGhRepo) + "\",";
   json += "\"uptimeSec\":" + String(millis() / 1000UL) + ",";
   json += "\"lastSeen\":" + String(lastSeen);
   json += "}";
@@ -396,6 +416,222 @@ static bool publishC3StatusToFirebase() {
   }
   lastFbResult = "Firebase HTTP " + String(code);
   return false;
+}
+
+
+static String jsonExtractStr(const String& body, const String& key) {
+  String pat = "\"" + key + "\"";
+  int k = body.indexOf(pat);
+  if (k < 0) return "";
+  int col = body.indexOf(':', k + pat.length());
+  if (col < 0) return "";
+  int p = col + 1;
+  while (p < (int)body.length() && (body[p] == ' ' || body[p] == '\t')) p++;
+  if (p >= (int)body.length()) return "";
+  if (body[p] == '"') {
+    int end = body.indexOf('"', p + 1);
+    return end > p ? body.substring(p + 1, end) : "";
+  }
+  int end = p;
+  while (end < (int)body.length() && body[end] != ',' && body[end] != '}' && body[end] != '\n' && body[end] != ' ') end++;
+  return body.substring(p, end);
+}
+
+static bool performDirectHttpsOta(const String& url, int targetBld) {
+  if (WiFi.status() != WL_CONNECTED) {
+    otaState = "error"; otaPct = 0; otaMsg = "Wi-Fi not connected";
+    return false;
+  }
+  if (!url.startsWith("https://")) {
+    otaState = "error"; otaPct = 0; otaMsg = "URL must start with https://";
+    publishC3StatusToFirebase();
+    return false;
+  }
+  otaTargetBuild = targetBld;
+  otaState = "downloading";
+  otaPct = 2;
+  otaMsg = "Connecting to GitHub...";
+  publishC3StatusToFirebase();
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setTimeout(20000);
+  if (!http.begin(client, url)) {
+    otaState = "error"; otaPct = 0; otaMsg = "HTTPS begin failed";
+    publishC3StatusToFirebase();
+    return false;
+  }
+  int code = http.GET();
+  if (code != 200) {
+    http.end();
+    otaState = "error"; otaPct = 0; otaMsg = "GitHub HTTP " + String(code);
+    publishC3StatusToFirebase();
+    return false;
+  }
+  int totalLen = http.getSize();
+  if (!Update.begin(totalLen > 0 ? (size_t)totalLen : UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+    String err = Update.errorString();
+    http.end();
+    otaState = "error"; otaPct = 0; otaMsg = "Update.begin failed: " + err;
+    publishC3StatusToFirebase();
+    return false;
+  }
+
+  otaState = "flashing";
+  otaPct = 5;
+  otaMsg = "Downloading & flashing (" + String(totalLen > 0 ? totalLen / 1024 : 0) + " KB)...";
+  publishC3StatusToFirebase();
+
+  WiFiClient* st = http.getStreamPtr();
+  uint8_t buf[2048];
+  size_t written = 0;
+  int lastReportedStep = 0;
+  unsigned long lastDataMs = millis();
+
+  digitalWrite(LED_PIN, LOW);
+  while (true) {
+    if (totalLen > 0 && (int)written >= totalLen) break;
+    size_t avail = st->available();
+    if (avail > 0) {
+      size_t want = avail > sizeof(buf) ? sizeof(buf) : avail;
+      size_t got = st->readBytes(buf, want);
+      if (got > 0) {
+        lastDataMs = millis();
+        if (Update.write(buf, got) != got) {
+          String err = Update.errorString();
+          Update.abort();
+          http.end();
+          digitalWrite(LED_PIN, ledUserOn ? LOW : HIGH);
+          otaState = "error"; otaMsg = "Flash write error: " + err;
+          publishC3StatusToFirebase();
+          return false;
+        }
+        written += got;
+        if ((written / 16384) % 2 == 0) digitalWrite(LED_PIN, LOW); else digitalWrite(LED_PIN, HIGH);
+        if (totalLen > 0) {
+          int pct = (int)((written * 100UL) / (size_t)totalLen);
+          if (pct > 99) pct = 99;
+          int step = pct / 25; // publish at 25%, 50%, 75%
+          if (step > lastReportedStep && step < 4) {
+            lastReportedStep = step;
+            otaPct = pct;
+            otaMsg = "Flashing " + String(pct) + "% (" + String(written / 1024) + "/" + String(totalLen / 1024) + " KB)";
+            publishC3StatusToFirebase();
+          }
+        }
+      }
+    } else {
+      if (!http.connected() && !st->available()) break;
+      if (millis() - lastDataMs > 15000) {
+        Update.abort();
+        http.end();
+        digitalWrite(LED_PIN, ledUserOn ? LOW : HIGH);
+        otaState = "error"; otaMsg = "Download stalled at " + String(written / 1024) + " KB";
+        publishC3StatusToFirebase();
+        return false;
+      }
+      delay(2);
+    }
+  }
+  http.end();
+
+  bool ok = (totalLen <= 0 || (int)written == totalLen) && Update.end(true);
+  digitalWrite(LED_PIN, ledUserOn ? LOW : HIGH);
+  if (!ok) {
+    String err = Update.errorString();
+    Update.abort();
+    otaState = "error"; otaMsg = "Verify failed: " + err;
+    publishC3StatusToFirebase();
+    return false;
+  }
+
+  otaState = "ok";
+  otaPct = 100;
+  otaMsg = "Updated to Build " + String(targetBld > 0 ? targetBld : C3_FW_BUILD + 1) + " (" + String(written / 1024) + " KB) — rebooting!";
+  publishC3StatusToFirebase();
+  delay(400);
+  ESP.restart();
+  return true;
+}
+
+static bool checkGithubForC3Update(bool forceFlash) {
+  if (WiFi.status() != WL_CONNECTED || !currentGhRepo.length()) return false;
+  String verUrl = "https://raw.githubusercontent.com/" + currentGhRepo + "/" + currentGhBranch + "/firmware/c3_version.json";
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setTimeout(10000);
+  if (!http.begin(client, verUrl)) return false;
+  int code = http.GET();
+  if (code != 200) { http.end(); return false; }
+  String body = http.getString();
+  http.end();
+
+  int remoteBuild = jsonExtractStr(body, "build").toInt();
+  String remoteVer = jsonExtractStr(body, "version");
+  if (remoteBuild > C3_FW_BUILD || (forceFlash && remoteBuild > 0)) {
+    String binUrl = "https://raw.githubusercontent.com/" + currentGhRepo + "/" + currentGhBranch + "/firmware/c3_latest.bin";
+    Serial.printf("[C3 Auto-OTA] New GitHub build %d (%s) > current %d -> flashing directly over Wi-Fi!\n",
+                  remoteBuild, remoteVer.c_str(), C3_FW_BUILD);
+    return performDirectHttpsOta(binUrl, remoteBuild);
+  }
+  otaState = "idle";
+  otaPct = 0;
+  otaMsg = "Up to date (Build " + String(C3_FW_BUILD) + ", GitHub Build " + String(remoteBuild) + ")";
+  return false;
+}
+
+static void pollC3FirebaseCommand() {
+  if (WiFi.status() != WL_CONNECTED || !currentFirebaseHost.length()) return;
+  String target = "https://" + currentFirebaseHost + "/c3Cmd.json";
+  if (currentFirebaseAuth.length() > 0) target += "?auth=" + currentFirebaseAuth;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setTimeout(6000);
+  if (!http.begin(client, target)) return;
+  int code = http.GET();
+  String body = (code == 200) ? http.getString() : "";
+  http.end();
+  body.trim();
+  if (!body.length() || body == "null") return;
+
+  // Clear /c3Cmd.json immediately so it won't loop
+  if (http.begin(client, target)) {
+    http.sendRequest("DELETE");
+    http.end();
+  }
+
+  String action = jsonExtractStr(body, "action");
+  if (action == "c3OtaUrl") {
+    String url = jsonExtractStr(body, "url");
+    int targetBld = jsonExtractStr(body, "targetBuild").toInt();
+    if (targetBld > 0 && targetBld <= C3_FW_BUILD) {
+      otaState = "idle"; otaPct = 0;
+      otaMsg = "Already on Build " + String(C3_FW_BUILD) + " (skipped duplicate)";
+      publishC3StatusToFirebase();
+      return;
+    }
+    if (!url.length()) {
+      url = "https://raw.githubusercontent.com/" + currentGhRepo + "/" + currentGhBranch + "/firmware/c3_latest.bin";
+    }
+    performDirectHttpsOta(url, targetBld);
+  } else if (action == "checkUpdate") {
+    bool force = (jsonExtractStr(body, "force") == "true");
+    checkGithubForC3Update(force);
+    publishC3StatusToFirebase();
+  } else if (action == "ledOn") {
+    applyBlueLed(true); publishC3StatusToFirebase();
+  } else if (action == "ledOff") {
+    applyBlueLed(false); publishC3StatusToFirebase();
+  } else if (action == "pinsHigh") {
+    applyAllPinsTest(true); publishC3StatusToFirebase();
+  } else if (action == "pinsLow") {
+    applyAllPinsTest(false); publishC3StatusToFirebase();
+  }
 }
 
 // ---------------- ESP-NOW Hub Protocol ----------------
@@ -843,6 +1079,8 @@ static void handleFirebasePage() {
        "<label>Device Name</label><input type='text' name='name' value='" + htmlEsc(currentDeviceName) + "'>"
        "<label>Firebase RTDB Host</label><input type='text' name='host' value='" + htmlEsc(currentFirebaseHost) + "' placeholder='your-db.firebaseio.com'>"
        "<label>Firebase Auth Token (optional)</label><input type='password' name='auth' value='" + htmlEsc(currentFirebaseAuth) + "'>"
+              "<label>GitHub Repo (Auto-OTA)</label><input type='text' name='ghRepo' value='" + htmlEsc(currentGhRepo) + "' placeholder='owner/repo'>"
+       "<label>GitHub Branch</label><input type='text' name='ghBranch' value='" + htmlEsc(currentGhBranch) + "' placeholder='main'>"
        "<label>Power Preset</label><select name='pwr'>"
        "<option value='normal'" + String(currentPowerPreset == "normal" ? " selected" : "") + ">Normal (160 MHz, fastest web UI)</option>"
        "<option value='low'" + String(currentPowerPreset == "low" ? " selected" : "") + ">Low Power (80 MHz, Wi-Fi modem sleep)</option>"
@@ -857,6 +1095,8 @@ static void handleFirebaseSave() {
   if (n.length()) currentDeviceName = n;
   currentFirebaseHost = cleanHost(server.arg("host"));
   currentFirebaseAuth = server.arg("auth");
+  String gr = server.arg("ghRepo"); gr.trim(); if (gr.length()) currentGhRepo = gr;
+  String gb = server.arg("ghBranch"); gb.trim(); if (gb.length()) currentGhBranch = gb;
   applyPowerPreset(server.arg("pwr"));
   saveSettings();
   publishC3StatusToFirebase();
@@ -957,6 +1197,15 @@ void loop() {
       if (!mdnsStarted) { mdnsStarted = MDNS.begin("c3mini"); }
       if (lastFbPublishMs == 0 || (now - lastFbPublishMs >= 60000UL)) {
         publishC3StatusToFirebase();
+      }
+      if (now - lastCmdPollMs >= 15000UL) {
+        lastCmdPollMs = now;
+        pollC3FirebaseCommand();
+      }
+      if ((!bootGhChecked && now >= 20000UL) || (now - lastGhCheckMs >= 600000UL)) {
+        bootGhChecked = true;
+        lastGhCheckMs = now;
+        checkGithubForC3Update(false);
       }
     } else if (now - lastWifiRetryMs >= 30000UL) {
       lastWifiRetryMs = now;

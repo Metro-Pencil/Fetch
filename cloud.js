@@ -32,49 +32,157 @@
 
 
   const C3_DEVICE_PAGES = [
-    ['', 'C3 Home & Controls', 'Website home, Blue LED toggle & 3.3V multimeter pin tester'],
-    ['wifi', 'C3 WiFi Settings', 'View, add & remove saved Wi-Fi networks on the C3'],
-    ['update', 'C3 Direct OTA Upload', 'Upload .bin directly to C3 (no ESP Hub needed)'],
-    ['firebase', 'C3 Firebase & Presets', 'Firebase RTDB host, device name & CPU power preset'],
+    ['', 'C3 Home & Controls', 'Live status, Blue LED toggle & 3.3V multimeter pin tester'],
+    ['wifi', 'C3 Wi-Fi Settings', 'View, add & remove saved Wi-Fi networks on the C3'],
+    ['update', 'C3 Direct .bin Upload', 'Upload .bin directly or flash HTTPS URL (no Hub needed)'],
+    ['firebase', 'C3 Firebase & Auto-OTA', 'Firebase host, GitHub auto-update repo & power preset'],
   ];
 
+  let lastC3Status = null;
+  let lastC3GithubVer = null;
+  let c3OtaPollTimer = null;
+
+  async function fetchC3GithubVersion(){
+    const repo = (lastC3Status && lastC3Status.ghRepo) || 'metro-pencil/Fetch';
+    try {
+      const r = await fetch('https://raw.githubusercontent.com/' + repo + '/main/firmware/c3_version.json?_=' + Date.now(), { cache: 'no-store' });
+      if (r.ok) lastC3GithubVer = await r.json();
+    } catch(e){}
+  }
+
   function renderC3StatusUi(c3){
-    const sec = document.getElementById('c3-dash-section');
-    const badge = document.getElementById('c3-status-badge');
-    const links = document.getElementById('c3-dash-links');
-    if (!sec || !badge || !links) return;
+    lastC3Status = c3 || lastC3Status;
+    const headPill = document.getElementById('c3-head-pill');
+    const summary  = document.getElementById('c3-summary-meta');
+    const verPill  = document.getElementById('c3-ver-pill');
+    const otaBar   = document.getElementById('c3-ota-bar');
+    const otaText  = document.getElementById('c3-ota-text');
+    const links    = document.getElementById('c3-dash-links');
+    const hint     = document.getElementById('c3-links-hint');
+    if (!headPill || !summary || !links) return;
+
+    const ghBld = lastC3GithubVer ? Number(lastC3GithubVer.build || 0) : 0;
+    const ghVer = lastC3GithubVer ? String(lastC3GithubVer.version || '') : '';
+
     if (!c3 || !isSafeHostOrIp(c3.ip) || c3.ip === '0.0.0.0'){
-      sec.style.display = 'none';
+      headPill.textContent = 'Offline';
+      headPill.className = 'status-pill warn';
+      summary.innerHTML = 'No <code>/c3Status.json</code> published yet — once your C3 connects to Wi-Fi (v2.0.0+), its live URL, version, and upload progress appear here automatically.';
+      if (verPill) verPill.textContent = ghBld ? ('GitHub Latest: v' + ghVer + ' #' + ghBld) : 'Waiting for C3…';
+      links.innerHTML = '<a class="link-tile" href="http://c3mini.local/" target="_blank" rel="noopener"><div class="link-tile-name">c3mini.local (mDNS)</div><div class="link-tile-desc">Try local mDNS shortcut on the same Wi-Fi</div></a>';
       return;
     }
-    sec.style.display = '';
+
     const lastSeenSec = Number(c3.lastSeen || 0);
     const ageMs = lastSeenSec > 1e9 ? Math.max(0, Date.now() - lastSeenSec * 1000) : Infinity;
     const online = ageMs <= 3 * 60 * 1000;
-    const cls = online ? 'ok' : 'warn';
-    const fwTxt = c3.fwVersion ? ('v' + c3.fwVersion + (c3.fwBuild ? ('#' + c3.fwBuild) : '')) : '';
-    badge.innerHTML = '<span class="status-pill ' + cls + '" style="margin-left:0;">' + (online ? 'ONLINE' : 'LAST SEEN') + '</span> ' +
+    headPill.textContent = online ? 'ONLINE' : 'OFFLINE';
+    headPill.className = 'status-pill ' + (online ? 'ok' : 'err');
+
+    const curBld = Number(c3.fwBuild || 0);
+    const curVer = c3.fwVersion ? ('v' + c3.fwVersion + (curBld ? (' #' + curBld) : '')) : 'unknown';
+    const seenStr = (lastSeenSec > 1e9 && typeof timeAgo === 'function') ? (' · seen ' + timeAgo(ageMs)) : '';
+    summary.innerHTML =
+      '<b>' + escapeHtml(curVer) + '</b> · ' +
       '<a href="http://' + encodeURI(c3.ip) + '/" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:underline;font-weight:600;">http://' + escapeHtml(c3.ip) + '/</a>' +
       (c3.ssid ? (' · ' + escapeHtml(c3.ssid)) : '') +
-      (fwTxt ? (' · ' + escapeHtml(fwTxt)) : '');
-    links.innerHTML = C3_DEVICE_PAGES.map(function(p){
+      (typeof c3.rssi === 'number' ? (' (' + c3.rssi + ' dBm)') : '') +
+      escapeHtml(seenStr);
+
+    if (verPill){
+      if (ghBld > 0 && curBld > 0){
+        if (ghBld > curBld){
+          verPill.innerHTML = '<span class="status-pill warn">Update ready: v' + escapeHtml(ghVer) + ' #' + ghBld + '</span>';
+        } else {
+          verPill.innerHTML = '<span class="status-pill ok">Up to date (#' + curBld + ')</span>';
+        }
+      } else {
+        verPill.textContent = 'Running ' + curVer;
+      }
+    }
+
+    const st = String(c3.otaState || 'idle');
+    const pct = Math.max(0, Math.min(100, Number(c3.otaPct || 0)));
+    const activeOta = (st === 'checking' || st === 'downloading' || st === 'flashing');
+    if (otaBar){
+      otaBar.style.width = (st === 'ok' ? 100 : pct) + '%';
+      otaBar.style.background = st === 'error' ? 'var(--err,#f87171)' : (st === 'ok' ? 'var(--ok,#34d399)' : 'var(--accent)');
+    }
+    if (otaText){
+      otaText.textContent = c3.otaMsg || (activeOta ? ('OTA ' + st + ' (' + pct + '%)…') : 'Idle — C3 checks GitHub automatically over Wi-Fi every 10 min.');
+    }
+    if (activeOta && !c3OtaPollTimer){
+      c3OtaPollTimer = setInterval(fetchC3Status, 3000);
+    } else if (!activeOta && c3OtaPollTimer){
+      clearInterval(c3OtaPollTimer);
+      c3OtaPollTimer = null;
+    }
+
+    if (hint) hint.textContent = 'Direct links to ' + (c3.name || 'ESP32-C3 Super Mini') + ' (' + c3.ip + '):';
+    const tiles = C3_DEVICE_PAGES.map(function(p){
       return '<a class="link-tile" href="http://' + encodeURI(c3.ip) + '/' + p[0] + '" target="_blank" rel="noopener">' +
         '<div class="link-tile-name">' + escapeHtml(p[1]) + '</div>' +
         '<div class="link-tile-desc">' + escapeHtml(p[2]) + '</div>' +
         '</a>';
-    }).join('');
+    });
+    tiles.push(
+      '<a class="link-tile" href="http://c3mini.local/" target="_blank" rel="noopener">' +
+      '<div class="link-tile-name">c3mini.local (mDNS)</div>' +
+      '<div class="link-tile-desc">Local hostname shortcut (works when mDNS is supported)</div>' +
+      '</a>'
+    );
+    links.innerHTML = tiles.join('');
   }
 
   async function fetchC3Status(){
     const host = getHost();
     if (!host) return;
     try {
-      const res = await fetch(appendAuthParam('https://' + host + '/c3Status.json'), { cache: 'no-store' });
-      if (!res.ok) return;
+      const [res] = await Promise.all([
+        fetch(appendAuthParam('https://' + host + '/c3Status.json'), { cache: 'no-store' }),
+        lastC3GithubVer ? Promise.resolve() : fetchC3GithubVersion()
+      ]);
+      if (!res.ok) { renderC3StatusUi(null); return; }
       const c3 = await res.json();
       renderC3StatusUi(c3);
     } catch(e){}
   }
+
+  window.refreshC3Section = async function(){
+    await fetchC3GithubVersion();
+    await fetchC3Status();
+    if (typeof showToast === 'function') showToast('Refreshed ESP32-C3 Super Mini status');
+  };
+
+  window.triggerC3DirectOta = async function(){
+    const host = getHost();
+    if (!host){ if (typeof showToast === 'function') showToast('Configure Firebase host first'); return; }
+    await fetchC3GithubVersion();
+    const repo = (lastC3Status && lastC3Status.ghRepo) || 'metro-pencil/Fetch';
+    const targetBuild = lastC3GithubVer ? Number(lastC3GithubVer.build || 0) : 0;
+    const version = lastC3GithubVer ? String(lastC3GithubVer.version || '') : '';
+    const url = 'https://raw.githubusercontent.com/' + repo + '/main/firmware/c3_latest.bin';
+    const payload = { id: 'c3_direct_' + Date.now(), action: 'c3OtaUrl', url, targetBuild, version, source: 'dashboard_c3_direct', ts: Date.now() };
+    const otaBar = document.getElementById('c3-ota-bar');
+    const otaText = document.getElementById('c3-ota-text');
+    if (otaBar) otaBar.style.width = '10%';
+    if (otaText) otaText.textContent = 'Command sent to /c3Cmd.json — waiting for C3 to pull from GitHub (up to 15s)…';
+    try {
+      const r = await fetch(appendAuthParam('https://' + host + '/c3Cmd.json'), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (r.ok){
+        if (typeof showToast === 'function') showToast('Direct Wi-Fi update queued for C3!');
+        if (!c3OtaPollTimer) c3OtaPollTimer = setInterval(fetchC3Status, 3000);
+      } else {
+        if (otaText) otaText.textContent = 'Failed to queue update (HTTP ' + r.status + ')';
+      }
+    } catch(e){
+      if (otaText) otaText.textContent = 'Error: ' + e.message;
+    }
+  };
 
   function renderDeviceLinks(ip){
     const safeIp = isSafeHostOrIp(ip) ? ip : '';
