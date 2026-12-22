@@ -132,13 +132,16 @@
     links.innerHTML = tiles.join('');
   }
 
+  let lastC3GhFetchAt = 0;
   async function fetchC3Status(){
     const host = getHost();
     if (!host) return;
+    const needGh = (!lastC3GithubVer || (Date.now() - lastC3GhFetchAt) >= 15000);
+    if (needGh) lastC3GhFetchAt = Date.now();
     try {
       const [res] = await Promise.all([
         fetch(appendAuthParam('https://' + host + '/c3Status.json'), { cache: 'no-store' }),
-        lastC3GithubVer ? Promise.resolve() : fetchC3GithubVersion()
+        needGh ? fetchC3GithubVersion() : Promise.resolve()
       ]);
       if (!res.ok) { renderC3StatusUi(null); return; }
       const c3 = await res.json();
@@ -159,8 +162,8 @@
     const repo = (lastC3Status && lastC3Status.ghRepo) || 'metro-pencil/Fetch';
     const targetBuild = lastC3GithubVer ? Number(lastC3GithubVer.build || 0) : 0;
     const version = lastC3GithubVer ? String(lastC3GithubVer.version || '') : '';
-    const url = 'https://raw.githubusercontent.com/' + repo + '/main/firmware/c3_latest.bin';
-    const payload = { id: 'c3_direct_' + Date.now(), action: 'c3OtaUrl', url, targetBuild, version, source: 'dashboard_c3_direct', ts: Date.now() };
+    const url = 'https://raw.githubusercontent.com/' + repo + '/main/firmware/c3_latest.bin?_=' + Date.now();
+    const payload = { id: 'c3_direct_' + Date.now(), action: 'c3OtaUrl', url, targetBuild, version, force: true, source: 'dashboard_c3_direct', ts: Date.now() };
     const otaBar = document.getElementById('c3-ota-bar');
     const otaText = document.getElementById('c3-ota-text');
     c3OtaTriggeredAt = Date.now();

@@ -1,3 +1,10 @@
+## v3.35.0 (Reliable C3 Direct Cloud OTA + OLED Grid Aliasing Fix — `c3_node.ino` v2.5.3 `#15`)
+- **C3 Direct Cloud OTA (`c3_node.ino` & `cloud.js`)**:
+  - Added cache-busters (`?_=<ts>`) to `c3_version.json` and `c3_latest.bin` so GitHub's 5-minute CDN cache no longer hides new builds.
+  - Added automatic **GitHub Pages fallback** (`metro-pencil.github.io/Fetch/firmware/c3_latest.bin`) + `WiFi.setSleep(false)` + `setHandshakeTimeout(15)` when `raw.githubusercontent.com` returns `HTTP -1`.
+  - Dashboard now re-checks GitHub `c3_version.json` every 15s (instead of caching once per page load), manual dashboard updates pass `force: true` so they aren't silently skipped, and C3 auto-checks GitHub every **2 min** (down from 10 min).
+- **OLED High-Res Image Conversion**: Unchecked **Crisp Pixels (Pixel Art)** by default so high-resolution JPGs downscale smoothly without aliasing faint graph-paper grid lines.
+
 ## v3.34.2 (C3 Editable Login Credentials & Disable-Password Option — `c3_node.ino` v2.5.2 `#14`)
 - **Login & Password Card (`/`)**: Added an NVS-backed **Login & Password** section on the C3 home page (`POST /auth/save`) to change the web UI username and password at any time, plus a **Require Login Password** toggle to disable authentication completely when desired.
 

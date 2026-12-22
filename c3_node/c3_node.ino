@@ -54,9 +54,9 @@
   };
 #endif
 
-#define C3_FW_VERSION "2.5.2"
-#define C3_FW_BUILD   14
-#define FW_NAME       C3_FW_VERSION "#14"
+#define C3_FW_VERSION "2.5.3"
+#define C3_FW_BUILD   15
+#define FW_NAME       C3_FW_VERSION "#15"
 #define LED_PIN       8         // ESP32-C3 Super Mini onboard blue LED (active LOW)
 #define ESPNOW_MAGIC  0xE5
 #define OTA_CHUNK_MAX 224
@@ -754,19 +754,39 @@ static bool performDirectHttpsOta(const String& url, int targetBld) {
   otaMsg = "Connecting to GitHub...";
   publishC3StatusToFirebase();
 
+  WiFi.setSleep(false);
+  String cb = String(url.indexOf('?') >= 0 ? "&_=" : "?_=") + String(millis());
+  String tryUrls[2];
+  tryUrls[0] = url + cb;
+  int slash = currentGhRepo.indexOf('/');
+  if (slash > 0) {
+    String owner = currentGhRepo.substring(0, slash);
+    String repo  = currentGhRepo.substring(slash + 1);
+    tryUrls[1] = "https://" + owner + ".github.io/" + repo + "/firmware/c3_latest.bin?_=" + String(millis());
+  }
+
   WiFiClientSecure client;
   client.setInsecure();
+  client.setHandshakeTimeout(15);
   HTTPClient http;
+  http.setReuse(false);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setTimeout(20000);
-  if (!http.begin(client, url)) {
-    otaState = "error"; otaPct = 0; otaMsg = "HTTPS begin failed";
-    publishC3StatusToFirebase();
-    return false;
-  }
-  int code = http.GET();
-  if (code != 200) {
+
+  int code = -1;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    if (!tryUrls[attempt].length()) continue;
+    if (attempt > 0) {
+      otaMsg = "Retrying via GitHub Pages...";
+      publishC3StatusToFirebase();
+      delay(250);
+    }
+    if (!http.begin(client, tryUrls[attempt])) { code = -1; continue; }
+    code = http.GET();
+    if (code == 200) break;
     http.end();
+  }
+  if (code != 200) {
     otaState = "error"; otaPct = 0; otaMsg = "GitHub HTTP " + String(code);
     publishC3StatusToFirebase();
     return false;
@@ -783,6 +803,7 @@ static bool performDirectHttpsOta(const String& url, int targetBld) {
   otaState = "flashing";
   otaPct = 5;
   otaMsg = "Downloading & flashing (" + String(totalLen > 0 ? totalLen / 1024 : 0) + " KB)...";
+  Serial.println("[C3 OTA] " + otaMsg);
 
   WiFiClient* st = http.getStreamPtr();
   uint8_t buf[2048];
@@ -857,16 +878,30 @@ static bool performDirectHttpsOta(const String& url, int targetBld) {
 
 static bool checkGithubForC3Update(bool forceFlash) {
   if (WiFi.status() != WL_CONNECTED || !currentGhRepo.length()) return false;
-  String verUrl = "https://raw.githubusercontent.com/" + currentGhRepo + "/" + currentGhBranch + "/firmware/c3_version.json";
+  WiFi.setSleep(false);
+  String cb = "?_=" + String(millis());
+  String urls[2];
+  urls[0] = "https://raw.githubusercontent.com/" + currentGhRepo + "/" + currentGhBranch + "/firmware/c3_version.json" + cb;
+  int slash = currentGhRepo.indexOf('/');
+  if (slash > 0) {
+    urls[1] = "https://" + currentGhRepo.substring(0, slash) + ".github.io/" + currentGhRepo.substring(slash + 1) + "/firmware/c3_version.json" + cb;
+  }
   WiFiClientSecure client;
   client.setInsecure();
+  client.setHandshakeTimeout(12);
   HTTPClient http;
+  http.setReuse(false);
   http.setTimeout(10000);
-  if (!http.begin(client, verUrl)) return false;
-  int code = http.GET();
-  if (code != 200) { http.end(); return false; }
-  String body = http.getString();
-  http.end();
+  int code = -1;
+  String body = "";
+  for (int i = 0; i < 2; i++) {
+    if (!urls[i].length()) continue;
+    if (!http.begin(client, urls[i])) continue;
+    code = http.GET();
+    if (code == 200) { body = http.getString(); http.end(); break; }
+    http.end();
+  }
+  if (code != 200 || !body.length()) return false;
 
   int remoteBuild = jsonExtractStr(body, "build").toInt();
   String remoteVer = jsonExtractStr(body, "version");
@@ -908,7 +943,8 @@ static void pollC3FirebaseCommand() {
   if (action == "c3OtaUrl") {
     String url = jsonExtractStr(body, "url");
     int targetBld = jsonExtractStr(body, "targetBuild").toInt();
-    if (targetBld > 0 && targetBld <= C3_FW_BUILD) {
+    bool force = (jsonExtractStr(body, "force") == "true") || (jsonExtractStr(body, "source") == "dashboard_c3_direct");
+    if (!force && targetBld > 0 && targetBld <= C3_FW_BUILD) {
       otaState = "idle"; otaPct = 0;
       otaMsg = "Already on Build " + String(C3_FW_BUILD) + " (skipped duplicate)";
       publishC3StatusToFirebase();
@@ -1501,7 +1537,7 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
 <label><span id='mThrTitle'>Threshold / Offset</span>: <b id='mThrVal'>128</b></label>
 <input type='range' id='mThr' min='10' max='245' value='128' style='width:100%;margin:4px 0 8px;'>
 <div style='display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin-bottom:10px;font-size:14px;'>
-  <label style='margin:0;'><input type='checkbox' id='mCrisp' checked> Crisp Pixels (No Blur)</label>
+  <label style='margin:0;'><input type='checkbox' id='mCrisp'> Crisp Pixels (Pixel Art)</label>
   <label style='margin:0;'><input type='checkbox' id='mInv'> Invert B&amp;W</label>
   <label id='vidLoopWrap' style='margin:0;display:none;'><input type='checkbox' id='mLoop' checked> Loop Video</label>
   <label id='vidFpsWrap' style='margin:0;display:none;'>FPS:
@@ -2057,7 +2093,7 @@ void loop() {
         lastCmdPollMs = now;
         pollC3FirebaseCommand();
       }
-      if ((!bootGhChecked && now >= 20000UL) || (now - lastGhCheckMs >= 600000UL)) {
+      if ((!bootGhChecked && now >= 15000UL) || (now - lastGhCheckMs >= 120000UL)) {
         bootGhChecked = true;
         lastGhCheckMs = now;
         checkGithubForC3Update(false);
