@@ -54,9 +54,9 @@
   };
 #endif
 
-#define C3_FW_VERSION "2.5.4"
-#define C3_FW_BUILD   16
-#define FW_NAME       C3_FW_VERSION "#16"
+#define C3_FW_VERSION "2.5.6"
+#define C3_FW_BUILD   18
+#define FW_NAME       C3_FW_VERSION "#18"
 #define LED_PIN       8         // ESP32-C3 Super Mini onboard blue LED (active LOW)
 #define ESPNOW_MAGIC  0xE5
 #define OTA_CHUNK_MAX 224
@@ -108,6 +108,7 @@ static String currentFirebaseAuth = FIREBASE_AUTH_DEFAULT;
 static String currentDeviceName   = "ESP32-C3 Super Mini";
 static String currentPowerPreset  = "normal"; // "normal" (160MHz) or "low" (80MHz)
 static String preferredSsid       = "";
+static bool   allowOpenWifi       = true;
 static String currentGhRepo       = "metro-pencil/Fetch";
 static String currentGhBranch     = "main";
 static bool   webAuthEnabled      = true;
@@ -498,6 +499,7 @@ static void loadSettings() {
   currentDeviceName  = prefs.getString("devName", "ESP32-C3 Super Mini");
   currentPowerPreset = prefs.getString("pwrMode", "normal");
   preferredSsid      = prefs.getString("prefSsid", "");
+  allowOpenWifi      = prefs.getBool("openWifi", true);
   currentGhRepo      = prefs.getString("ghRepo", "metro-pencil/Fetch");
   currentGhBranch    = prefs.getString("ghBranch", "main");
   oledText           = prefs.getString("oledTxt", "ESP32-C3 Ready!");
@@ -525,6 +527,7 @@ static void saveSettings() {
   prefs.putString("devName", currentDeviceName);
   prefs.putString("pwrMode", currentPowerPreset);
   prefs.putString("prefSsid", preferredSsid);
+  prefs.putBool("openWifi", allowOpenWifi);
   prefs.putString("ghRepo", currentGhRepo);
   prefs.putString("ghBranch", currentGhBranch);
   prefs.putString("oledTxt", oledText);
@@ -623,14 +626,15 @@ static bool tryConnectEntry(const void* entryPtr) {
   } else {
     WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE, INADDR_NONE);
   }
-  WiFi.begin(e.ssid.c_str(), e.password.c_str());
+  if (e.password.length() > 0) WiFi.begin(e.ssid.c_str(), e.password.c_str());
+  else                         WiFi.begin(e.ssid.c_str());
   unsigned long t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 7000) delay(100);
   return (WiFi.status() == WL_CONNECTED);
 }
 
 static bool connectToSavedWifi() {
-  if (wifiNetworks.empty()) return false;
+  if (wifiNetworks.empty() && !allowOpenWifi) return false;
   WiFi.mode(WIFI_STA);
   // Scan visible SSIDs first (~1.5s) so offline reconnects do not block 20 x 7s = 140s
   int found = WiFi.scanNetworks(false, false, false, 200);
@@ -652,6 +656,51 @@ static bool connectToSavedWifi() {
       if (visible && tryConnectEntry(&wifiNetworks[i])) {
         WiFi.scanDelete();
         return true;
+      }
+    }
+
+    // Fallback: connect to nearby open (no-password) Wi-Fi networks sorted by strongest signal
+    if (allowOpenWifi) {
+      struct OpenNet { String ssid; int32_t rssi; };
+      std::vector<OpenNet> openNets;
+      for (int s = 0; s < found; s++) {
+        if (WiFi.encryptionType(s) != WIFI_AUTH_OPEN) continue;
+        String cand = WiFi.SSID(s);
+        if (!cand.length()) continue;
+        int32_t rssi = WiFi.RSSI(s);
+        bool exists = false;
+        for (size_t k = 0; k < openNets.size(); k++) {
+          if (openNets[k].ssid == cand) {
+            if (rssi > openNets[k].rssi) openNets[k].rssi = rssi;
+            exists = true;
+            break;
+          }
+        }
+        if (!exists) openNets.push_back({cand, rssi});
+      }
+      for (size_t a = 0; a < openNets.size(); a++) {
+        for (size_t b = a + 1; b < openNets.size(); b++) {
+          if (openNets[b].rssi > openNets[a].rssi) {
+            OpenNet tmp = openNets[a];
+            openNets[a] = openNets[b];
+            openNets[b] = tmp;
+          }
+        }
+      }
+      size_t maxTry = openNets.size() > 6 ? 6 : openNets.size();
+      for (size_t i = 0; i < maxTry; i++) {
+        Serial.printf("[WiFi] Trying open AP: %s (%d dBm)
+", openNets[i].ssid.c_str(), (int)openNets[i].rssi);
+        WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE, INADDR_NONE);
+        WiFi.begin(openNets[i].ssid.c_str());
+        unsigned long t0 = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - t0 < 7000) delay(100);
+        if (WiFi.status() == WL_CONNECTED) {
+          Serial.printf("[WiFi] Connected to open AP: %s (%s)
+", openNets[i].ssid.c_str(), WiFi.localIP().toString().c_str());
+          WiFi.scanDelete();
+          return true;
+        }
       }
     }
   }
@@ -1290,6 +1339,15 @@ static void handleWifiPage() {
   }
   b += "</div>";
 
+  b += "<div class='card'><b>Open Wi-Fi Auto-Fallback</b>"
+       "<div class='row'><span>Status</span><b>" + String(allowOpenWifi ? "Enabled (auto-joins strongest open AP)" : "Disabled (saved networks only)") + "</b></div>"
+       "<form method='POST' action='/wifi/open'>"
+       "<label style='display:flex;align-items:center;gap:8px;margin:8px 0 12px;font-size:14px;'>"
+       "<input type='checkbox' name='allow' value='1'" + String(allowOpenWifi ? " checked" : "") + "> Connect to nearby open (no-password) Wi-Fi if no saved network is in range"
+       "</label>"
+       "<input type='submit' class='sec' value='Save Open Wi-Fi Setting'>"
+       "</form></div>";
+
   b += "<div class='card'><b>Add / Update Wi-Fi Network</b>"
        "<form method='POST' action='/wifi/add'>"
        "<label>SSID</label><input type='text' name='ssid' required>"
@@ -1339,6 +1397,14 @@ static void handleWifiAdd() {
   delay(150);
   connectToSavedWifi();
   publishC3StatusToFirebase();
+}
+
+static void handleWifiOpenToggle() {
+  if (!ensureAuth()) return;
+  allowOpenWifi = (server.arg("allow") == "1");
+  saveSettings();
+  server.sendHeader("Location", "/wifi");
+  server.send(303);
 }
 
 static void handleWifiRemove() {
@@ -1540,6 +1606,7 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
   <label style='margin:0;'><input type='checkbox' id='mCrisp'> Crisp Pixels (Pixel Art)</label>
   <label style='margin:0;'><input type='checkbox' id='mInv'> Invert B&amp;W</label>
   <label id='vidLoopWrap' style='margin:0;display:none;'><input type='checkbox' id='mLoop' checked> Loop Video</label>
+  <label id='vidSoundWrap' style='margin:0;display:none;'><input type='checkbox' id='mSound' checked> Play Sound</label>
   <label id='vidFpsWrap' style='margin:0;display:none;'>FPS:
     <select id='mFps' style='width:auto;display:inline;padding:3px 6px;'>
       <option value='5'>5</option>
@@ -1554,7 +1621,7 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
   <button type='button' id='btnPlayVid' class='ok' style='display:none;'>Stream Video to OLED</button>
   <button type='button' id='btnStopVid' class='sec' style='display:none;'>Stop Video</button>
 </div>
-<video id='mVid' playsinline muted style='display:none;'></video>
+<video id='mVid' playsinline style='display:none;'></video>
 <pre id='mediaOut'>Loading OLED dimensions...</pre>
 </div>
 <script>
@@ -1577,6 +1644,7 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
   const crispEl=document.getElementById('mCrisp');
   const invEl=document.getElementById('mInv');
   const loopEl=document.getElementById('mLoop');
+  const soundEl=document.getElementById('mSound');
   const fpsEl=document.getElementById('mFps');
   let curImg=null, isVid=false, streaming=false, objUrl=null, lastHex='', sentFrames=0, fpsStart=0;
 
@@ -1794,6 +1862,8 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
       btnPlay.style.display='inline-block';btnPlay.disabled=false;
       btnStop.style.display='inline-block';btnStop.disabled=true;
       document.getElementById('vidLoopWrap').style.display='inline';
+      document.getElementById('vidSoundWrap').style.display='inline';
+      vid.muted=!soundEl.checked;
       document.getElementById('vidFpsWrap').style.display='inline';
       vid.src=objUrl;
       vid.loop=loopEl.checked;
@@ -1806,6 +1876,7 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
       btnImg.style.display='inline-block';btnImg.disabled=false;
       btnPlay.style.display='none';btnStop.style.display='none';
       document.getElementById('vidLoopWrap').style.display='none';
+      document.getElementById('vidSoundWrap').style.display='none';
       document.getElementById('vidFpsWrap').style.display='none';
       const im=new Image();
       im.onload=function(){
@@ -1819,6 +1890,7 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
 
   [fitEl,dithEl,thrEl,crispEl,invEl].forEach(el=>el.addEventListener('input',refreshPreview));
   loopEl.addEventListener('change',()=>{vid.loop=loopEl.checked;});
+  soundEl.addEventListener('change',()=>{vid.muted=!soundEl.checked;});
 
   btnImg.onclick=async function(){
     if(!lastHex) return;
@@ -1836,6 +1908,7 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
     streaming=true;sentFrames=0;fpsStart=performance.now();
     btnPlay.disabled=true;btnStop.disabled=false;
     vid.loop=loopEl.checked;
+    vid.muted=!soundEl.checked;
     try{await vid.play();}catch(e){}
     streamLoop();
   };
@@ -2000,6 +2073,7 @@ static void setupWebServer() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/auth/save", HTTP_POST, handleAuthSave);
   server.on("/wifi", HTTP_GET, handleWifiPage);
+  server.on("/wifi/open", HTTP_POST, handleWifiOpenToggle);
   server.on("/wifi/add", HTTP_POST, handleWifiAdd);
   server.on("/wifi/remove", HTTP_POST, handleWifiRemove);
   server.on("/update", HTTP_GET, handleUpdatePage);
