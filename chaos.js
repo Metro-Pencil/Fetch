@@ -92,8 +92,8 @@
     return {
       actualAcc: Math.round(actualAcc * 10) / 10,
       meanErrSec: Math.round(meanErrSec * 10) / 10,
-      tempMae: nComp ? Math.round((tErrSum / nComp) * 100) / 100 : 0,
-      humMae: nComp ? Math.round((hErrSum / nComp) * 100) / 100 : 0
+      tempMae: nComp ? Math.round((tErrSum / nComp) * 100) / 100 : null,
+      humMae: nComp ? Math.round((hErrSum / nComp) * 100) / 100 : null
     };
   }
 
@@ -406,14 +406,14 @@
 
       const faultRows = faults.map(f =>
         '<div class="hw-ev-row"><div class="hw-ev-head">' +
-          '<span class="status-pill" style="background:rgba(192,132,252,0.18);color:#c084fc;border:1px solid rgba(192,132,252,0.4);">COSMETIC TEST</span>' +
+          '<span class="status-pill" style="background:rgba(192,132,252,0.18);color:var(--accent,#c084fc);border:1px solid var(--accent,#c084fc);">COSMETIC TEST</span>' +
           '<span class="hw-ev-dev">' + escapeHtml(String(f.device || 'fault').toUpperCase()) + '</span>' +
           '<span class="hw-ev-time">' + escapeHtml(fmtShortTime(f.ep)) + '</span></div>' +
           '<div class="hw-ev-cause">' + escapeHtml(f.cause || 'Injected synthetic fault') + '</div></div>'
       ).join('');
 
       detailEl.innerHTML =
-        '<div class="ota-meta" style="margin:6px 0;">Run <b>' + escapeHtml(run.id) + '</b> · Dropped <b>' + Number(run.droppedPoints || 0) + '</b> real points cosmically · Mean Error <b>±' + m.meanErrSec + 's</b> · Actual Accuracy <b>' + m.actualAcc + '%</b> · <span style="color:#c084fc;font-weight:600;">100% Isolated Cosmetic Test (Real /readings untouched)</span></div>' +
+        '<div class="ota-meta" style="margin:6px 0;">Run <b>' + escapeHtml(run.id) + '</b> · Dropped <b>' + Number(run.droppedPoints || 0) + '</b> real points cosmically · Mean Error <b>±' + m.meanErrSec + 's</b> · Actual Accuracy <b>' + m.actualAcc + '%</b> · <span style="color:var(--accent,#c084fc);font-weight:600;">100% Isolated Cosmetic Test (Real /readings untouched)</span></div>' +
         '<table class="rollup-table"><thead><tr><th>Cosmetic Chunk</th><th>True Time</th><th>Predicted</th><th>Error</th><th>Self Acc %</th></tr></thead><tbody>' + rows + '</tbody></table>' +
         '<div style="margin-top:8px;">' + faultRows + '</div>';
     }
@@ -450,7 +450,6 @@
       }
       renderAccuracyMeter();
       renderSelectedChaosRun();
-      saveChaosMetricsToFirebase();
       if (showFeedback && typeof showToast === 'function') showToast('Loaded ' + chaosRuns.length + ' Chaos Lab run(s)');
     } catch(e){
       if (showFeedback && typeof showToast === 'function') showToast('Chaos Lab fetch failed: ' + e.message);
@@ -481,11 +480,11 @@
     let segStart = 0;
     for (let i = 1; i < allPts.length; i++){
       if (allPts[i].ep - allPts[i - 1].ep > 900){
-        if (i - segStart >= 55) cleanSegs.push([segStart, i]);
+        if (i - segStart >= 45) cleanSegs.push([segStart, i]);
         segStart = i;
       }
     }
-    if (allPts.length - segStart >= 55) cleanSegs.push([segStart, allPts.length]);
+    if (allPts.length - segStart >= 45) cleanSegs.push([segStart, allPts.length]);
 
     let slice;
     if (cleanSegs.length){
@@ -507,18 +506,20 @@
     const anchorR = N - randInt(5, 8);
     const mid = anchorR - anchorL;
 
-    // Randomize chunk count (3..5), random hole sizes (~18-32% deleted), random chunk lengths, random DHT22 delay
-    const numChunks = randInt(3, 5);
+    // Randomize chunk count safely bounded by mid so droppedTotal + keepTotal === mid
+    const maxChunks = Math.max(2, Math.min(5, Math.floor((mid - 4) / 3)));
+    const numChunks = randInt(Math.min(3, maxChunks), maxChunks);
     const numHoles = numChunks + 1;
-    const targetDrop = Math.max(numHoles, Math.round(mid * (0.18 + Math.random() * 0.14)));
+    const maxDrop = Math.max(numHoles, mid - numChunks * 2);
+    const targetDrop = Math.min(maxDrop, Math.max(numHoles, Math.round(mid * (0.18 + Math.random() * 0.14))));
     const holes = Array.from({ length: numHoles }, () => 1);
-    let remDrop = targetDrop - numHoles;
+    let remDrop = Math.max(0, targetDrop - numHoles);
     while (remDrop > 0){
       holes[randInt(0, numHoles - 1)]++;
       remDrop--;
     }
     const droppedTotal = holes.reduce((a, b) => a + b, 0);
-    const keepTotal = Math.max(numChunks * 2, mid - droppedTotal);
+    const keepTotal = mid - droppedTotal;
 
     // Randomize chunk lengths (each at least 2 points)
     const cLens = Array.from({ length: numChunks }, () => 2);
@@ -602,7 +603,7 @@
     const actualAccuracyPct = Math.max(0, Math.min(100, Math.round((100 - (meanErrSec / 18.0)) * 10) / 10));
     const nowEp = Math.floor(Date.now() / 1000);
     const runObj = {
-      id: 'chaos_' + nowEp,
+      id: 'chaos_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
       cosmetic: true,
       synthetic: true,
       source: 'browser_stress',
@@ -627,12 +628,12 @@
     const host = (typeof getHost === 'function') ? getHost() : '';
     if (host){
       try {
-        await fetch(appendAuthParam('https://' + host + '/chaosLab/runs/' + encodeURIComponent(runObj.id) + '.json'), {
+        const res = await fetch(appendAuthParam('https://' + host + '/chaosLab/runs/' + encodeURIComponent(runObj.id) + '.json'), {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(runObj)
         });
-        await saveChaosMetricsToFirebase();
+        if (res.ok) await saveChaosMetricsToFirebase();
       } catch(e){}
     }
     if (typeof showToast === 'function'){

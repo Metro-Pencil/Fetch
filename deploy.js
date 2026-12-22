@@ -77,6 +77,9 @@
     const combined = new Uint8Array(header.length + bytes.length);
     combined.set(header, 0);
     combined.set(bytes, header.length);
+    if (!window.crypto || !crypto.subtle) {
+      throw new Error('SHA-1 requires HTTPS (open the GitHub Pages URL instead of plain HTTP)');
+    }
     const buf = await crypto.subtle.digest('SHA-1', combined);
     return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
   }
@@ -106,6 +109,14 @@
       else {
         if (c === '/' && nxt === '/'){ inLc = true; i++; }
         else if (c === '/' && nxt === '*'){ inBc = true; i++; }
+        else if (c === 'R' && nxt === '"'){
+          const openP = src.indexOf('(', i + 2);
+          if (openP > i + 1 && openP - (i + 2) <= 16){
+            const delim = ')' + src.slice(i + 2, openP) + '"';
+            const closeP = src.indexOf(delim, openP + 1);
+            if (closeP >= 0){ i = closeP + delim.length - 1; i++; continue; }
+          }
+        }
         else if (c === '"') inStr = true;
         else if (c === "'") inChr = true;
         else if (c === '{') depth++;
@@ -179,7 +190,7 @@
       c3ActionHtml = '<div style="margin-top:6px;font-size:12px;"><b>C3 Actions:</b> <span class="status-pill warn">QUEUED</span> <span class="minimal-pill-hint">Waiting for C3 firmware build…</span></div>';
     }
     const c3PushBtn = job.repo
-      ? '<div style="margin-top:8px;"><button type="button" class="btn-secondary" style="font-size:11px;padding:4px 10px;" onclick="window.queueC3CloudOta && window.queueC3CloudOta()">Push Latest C3 Firmware (Cloud OTA)</button></div>'
+      ? '<div style="margin-top:8px;"><button type="button" class="btn-ghost" style="font-size:11px;padding:4px 10px;" onclick="window.queueC3CloudOta && window.queueC3CloudOta()">Push Latest C3 Firmware (Cloud OTA)</button></div>'
       : '';
 
     box.innerHTML =
@@ -220,28 +231,21 @@
     const cmdId = 'auto_c3_ota_pwa_' + (targetBuild || 'latest') + '_' + String(Date.now()).slice(-6);
     const payload = { id: cmdId, action: 'c3OtaUrl', url: rawUrl, targetBuild, version, source: manual ? 'pwa_manual_c3_ota' : 'pwa_auto_c3_ota', ts: Date.now() };
     try {
-      // Direct C3 Wi-Fi pull (/c3Cmd.json) + Hub relay fallback (/cmdQueue)
-      fetch(appendAuthParam('https://' + host + '/c3Cmd.json'), {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      }).catch(() => {});
-      const r = await fetch(appendAuthParam('https://' + host + '/cmdQueue/' + encodeURIComponent(cmdId) + '.json'), {
+      // Direct C3 Wi-Fi pull (/c3Cmd.json only — avoids dual-path race with Hub ESP-NOW relay)
+      const c3Res = await fetch(appendAuthParam('https://' + host + '/c3Cmd.json'), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      if (r.ok){
-        if (job){ job.c3OtaAutoQueued = true; saveJob(job); renderDeployStatus(job); }
-        if (typeof showToast === 'function') showToast('C3 Cloud OTA queued (Build ' + (targetBuild || '?') + ') — Hub is streaming to C3!');
+      if (c3Res.ok) {
+        if (job) { job.c3OtaAutoQueued = true; saveJob(job); renderDeployStatus(job); }
+        if (manual && typeof showToast === 'function') showToast('Direct C3 Wi-Fi OTA queued (/c3Cmd.json)!');
         return true;
       }
-      if (manual && typeof showToast === 'function') showToast('Failed to queue C3 OTA (HTTP ' + r.status + ')');
-    } catch(e){
-      if (manual && typeof showToast === 'function') showToast('C3 OTA queue error: ' + e.message);
-    }
-    return false;
+      return false;
+    } catch(e) { return false; }
   }
+
   window.queueC3CloudOta = function(){ return queueC3OtaCommand(loadJob(), true); };
 
   async function pollDeployActions(manual){
@@ -252,7 +256,7 @@
     }
     const cfg = getGhConfig();
     try {
-      const res = await ghFetchRetry('https://api.github.com/repos/' + job.repo + '/actions/runs?per_page=10&_=' + Date.now(), {
+      const res = await ghFetchRetry('https://api.github.com/repos/' + job.repo + '/actions/runs?per_page=30&_=' + Date.now(), {
         headers: ghHeaders(cfg.pat), cache: 'no-store'
       }, 'Actions API');
       if (!res.ok) throw new Error('Actions API HTTP ' + res.status);
@@ -287,12 +291,12 @@
             const shortSha = (job.commitSha || '').slice(0, 7) || String(Date.now());
             const cmdId = 'auto_ota_pwa_' + shortSha;
             const rawUrl = 'https://raw.githubusercontent.com/' + job.repo + '/' + (job.branch || 'main') + '/firmware/latest.bin';
-            let targetBuild = 0;
+            let targetBuild = 0, fwVersion = job.version || '';
             try {
               const vr = await fetch('https://raw.githubusercontent.com/' + job.repo + '/' + (job.branch || 'main') + '/firmware/version.json?_=' + Date.now(), { cache: 'no-store' });
-              if (vr.ok){ const vj = await vr.json(); targetBuild = Number(vj.build || 0); }
+              if (vr.ok){ const vj = await vr.json(); targetBuild = Number(vj.build || 0); if (vj.version) fwVersion = String(vj.version); }
             } catch(e){}
-            const otaPayload = { id: cmdId, action: 'otaUrl', url: rawUrl, targetBuild, version: job.version || '', source: 'pwa_auto_ota', ts: Date.now() };
+            const otaPayload = { id: cmdId, action: 'otaUrl', url: rawUrl, targetBuild, version: fwVersion, source: 'pwa_auto_ota', ts: Date.now() };
             fetch(appendAuthParam('https://' + host + '/cmdQueue/' + encodeURIComponent(cmdId) + '.json'), {
               method: 'PUT',
               headers: { 'Content-Type': 'application/json' },
@@ -359,10 +363,12 @@
     pollTimer = setInterval(() => {
       ticks++;
       const j = loadJob();
-      if (!j || ticks > 60 || (j.actionRun && j.actionRun.head_sha === j.commitSha && j.actionRun.status === 'completed')){
+      const hubDone = !j || (j.inoChanged !== true) || (j.actionRun && j.actionRun.head_sha === j.commitSha && j.actionRun.status === 'completed');
+      const c3Done  = !j || (j.c3InoChanged !== true) || (j.c3ActionRun && j.c3ActionRun.head_sha === j.commitSha && j.c3ActionRun.status === 'completed');
+      if (!j || ticks > 60 || (hubDone && c3Done)){
         clearInterval(pollTimer); pollTimer = null; return;
       }
-      if (j.inoChanged === false && ticks >= 2){ clearInterval(pollTimer); pollTimer = null; return; }
+      if (j.inoChanged === false && j.c3InoChanged !== true && ticks >= 2){ clearInterval(pollTimer); pollTimer = null; return; }
       pollDeployActions(false);
     }, 6000);
   }

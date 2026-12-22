@@ -1,4 +1,4 @@
-  const APP_VERSION = '3.28.1';
+  const APP_VERSION = '3.30.1';
   document.getElementById('version-badge').textContent = 'v' + APP_VERSION;
 
   const VIEW_ORDER = ['dashboard', 'graphs', 'controls', 'system'];
@@ -62,18 +62,19 @@ function applyBtnJobVisual(el, job){
   if (!el || !job) return;
   if (!el.dataset.origHtml) el.dataset.origHtml = el.innerHTML;
   el.classList.remove('btn-busy', 'btn-ok-flash', 'btn-err-flash');
+  const esc = (s) => (typeof escapeHtml === 'function') ? escapeHtml(s) : String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   if (job.status === 'running'){
     el.classList.add('btn-busy');
     el.disabled = true;
-    el.innerHTML = '<span class="btn-spin"></span>' + (job.busyLabel || 'Working…');
+    el.innerHTML = '<span class="btn-spin"></span>' + esc(job.busyLabel || 'Working…');
   } else if (job.status === 'ok'){
     el.disabled = false;
     el.classList.add('btn-ok-flash');
-    el.innerHTML = '✓ ' + (job.okLabel || 'Done');
+    el.innerHTML = '✓ ' + esc(job.okLabel || 'Done');
   } else if (job.status === 'err'){
     el.disabled = false;
     el.classList.add('btn-err-flash');
-    el.innerHTML = '✕ ' + (job.errLabel || 'Failed');
+    el.innerHTML = '✕ ' + esc(job.errLabel || 'Failed');
   } else {
     el.disabled = false;
     if (el.dataset.origHtml) el.innerHTML = el.dataset.origHtml;
@@ -131,7 +132,8 @@ window.runBtnJob = async function runBtnJob(btn, key, fn, busyLabel, okLabel){
       if (btn) applyBtnJobVisual(btn, job);
       delete jobs[key];
     }, 3500);
-    throw e;
+    console.warn('[runBtnJob]', key, e);
+    return undefined;
   }
 };
 
@@ -176,6 +178,8 @@ function showView(name, slideDir){
       if (name === 'graphs'){
         if (chartTemp){ chartTemp.resize(); chartTemp.update('none'); }
         if (chartHum){ chartHum.resize(); chartHum.update('none'); }
+        if (typeof chartBattPct !== 'undefined' && chartBattPct){ chartBattPct.resize(); chartBattPct.update('none'); }
+        if (typeof chartBattVolt !== 'undefined' && chartBattVolt){ chartBattVolt.resize(); chartBattVolt.update('none'); }
       }
     }, 190);
     if (window.scrollY > 0) window.scrollTo(0, 0);
@@ -190,6 +194,11 @@ function showView(name, slideDir){
     }
     fetchReadings();
     fetchStatus();
+    if (typeof window.refreshC3Section === 'function') window.refreshC3Section();
+    if (typeof window.fetchHwEvents === 'function') window.fetchHwEvents();
+    if (typeof window.fetchUnindexedSessions === 'function') window.fetchUnindexedSessions();
+    if (typeof window.fetchChaosLabRuns === 'function') window.fetchChaosLabRuns(false);
+    if (typeof window.refreshLossLedger === 'function') window.refreshLossLedger(false);
     if (currentViewName === 'controls') fetchFirmwareInfo();
     showToast('Refreshing live data…');
   }
@@ -215,7 +224,8 @@ function showView(name, slideDir){
       const x2 = cx + rOuter * Math.cos(rad);
       const y2 = cy + rOuter * Math.sin(rad);
       const sw = isAccentBar ? 3.2 : (isActive ? 1.8 : 1.15);
-      const stroke = isAccentBar ? '#F7F5F0' : (isActive ? accentColor : 'rgba(244,242,238,0.22)');
+      const isLight = document.documentElement.getAttribute('data-theme') === 'atelier';
+      const stroke = isAccentBar ? (isLight ? '#1E1814' : '#F7F5F0') : (isActive ? accentColor : (isLight ? 'rgba(30,24,20,0.16)' : 'rgba(244,242,238,0.22)'));
       const op = isAccentBar ? (0.65 + (5 - distFromTip) * 0.07) : (isActive ? 0.78 : 0.45);
       markup += '<line x1="' + x1.toFixed(1) + '" y1="' + y1.toFixed(1) + '" x2="' + x2.toFixed(1) + '" y2="' + y2.toFixed(1) +
         '" stroke="' + stroke + '" stroke-width="' + sw + '" stroke-linecap="round" opacity="' + op.toFixed(2) + '"/>';

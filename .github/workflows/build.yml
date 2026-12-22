@@ -100,15 +100,24 @@ jobs:
           path: build/*.bin
 
       - name: Publish firmware/latest.bin & firmware/version.json
+        id: publish_fw
         run: |
+          # Parse version metadata from the EXACT compiled commit BEFORE syncing remote branch
+          FW_VER=$(tr -d '\r' < room_logger/room_logger.ino | grep -m1 '#define FW_VERSION' | sed -E 's/.*"([^"]+)".*/\1/')
+          FW_BLD=$(tr -d '\r' < room_logger/room_logger.ino | grep -m1 '#define FW_BUILD' | awk '{print $3}')
+          FW_VER="${FW_VER:-unknown}"
+          FW_BLD="${FW_BLD:-0}"
+          echo "fw_ver=${FW_VER}" >> "$GITHUB_OUTPUT"
+          echo "fw_bld=${FW_BLD}" >> "$GITHUB_OUTPUT"
+
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          # Sync with latest remote branch before writing firmware/ so parallel pushes never cause non-fast-forward rejection
           git fetch origin "${GITHUB_REF_NAME}"
           git checkout "${GITHUB_REF_NAME}"
           git reset --hard "origin/${GITHUB_REF_NAME}"
 
+          OLD_SHA=$(sha256sum firmware/latest.bin 2>/dev/null | awk '{print $1}' || true)
           mkdir -p firmware
           cp build/room_logger.ino.bin firmware/latest.bin
 
@@ -116,10 +125,12 @@ jobs:
           BIN_SHA256=$(sha256sum firmware/latest.bin | awk '{print $1}')
           BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           SHORT_SHA="${GITHUB_SHA::7}"
-          FW_VER=$(grep -m1 '#define FW_VERSION' room_logger/room_logger.ino | sed -E 's/.*"([^"]+)".*/\1/')
-          FW_BLD=$(grep -m1 '#define FW_BUILD' room_logger/room_logger.ino | awk '{print $3}')
-          FW_VER="${FW_VER:-unknown}"
-          FW_BLD="${FW_BLD:-0}"
+
+          if [ "$OLD_SHA" = "$BIN_SHA256" ] && [ -f firmware/version.json ]; then
+            echo "Binary SHA256 unchanged (${BIN_SHA256}); skipping commit & auto-OTA."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           cat <<EOF > firmware/version.json
           {
@@ -136,13 +147,18 @@ jobs:
           git add firmware/latest.bin firmware/version.json
           if git diff --cached --quiet; then
             echo "No firmware changes to commit."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             git commit -m "OTA firmware build ${SHORT_SHA}"
-            git push origin "HEAD:${GITHUB_REF_NAME}" || (git pull --rebase -X theirs origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}")
+            for attempt in 1 2 3; do
+              if git push origin "HEAD:${GITHUB_REF_NAME}"; then break; fi
+              git pull --rebase -X theirs origin "${GITHUB_REF_NAME}"
+            done
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Queue Auto-OTA to ESP32 via Firebase (/cmdQueue)
-        if: success()
+        if: success() && steps.publish_fw.outputs.changed == 'true' 
         env:
           SECRETS_H: ${{ secrets.SECRETS_H }}
           FIREBASE_HOST_SECRET: ${{ secrets.FIREBASE_HOST }}
@@ -170,10 +186,8 @@ jobs:
           fi
 
           SHORT_SHA="${GITHUB_SHA::7}"
-          FW_VER=$(grep -m1 '#define FW_VERSION' room_logger/room_logger.ino | sed -E 's/.*"([^"]+)".*/\1/')
-          FW_BLD=$(grep -m1 '#define FW_BUILD' room_logger/room_logger.ino | awk '{print $3}')
-          FW_VER="${FW_VER:-unknown}"
-          FW_BLD="${FW_BLD:-0}"
+          FW_VER="${{ steps.publish_fw.outputs.fw_ver }}"
+          FW_BLD="${{ steps.publish_fw.outputs.fw_bld }}"
           CMD_ID="auto_ota_${FW_BLD}_${SHORT_SHA}"
           RAW_URL="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/firmware/latest.bin"
           NOW_MS=$(( $(date +%s) * 1000 ))

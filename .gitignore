@@ -1,3 +1,5 @@
 room_logger/secrets.h
+c3_node/secrets.h
 secrets.h
 build/
+build_c3/

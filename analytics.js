@@ -69,13 +69,27 @@
   // keyed by sample count so already-computed historical days are never redundantly re-averaged.
   const FROZEN_DAILY_LS = 'rl_frozen_daily_cache_v1';
   let frozenDailyCache = null;
+  let frozenDailyCacheHost = '';
+
+  function getFrozenDailyKey(){
+    const h = (typeof getHost === 'function') ? (getHost() || 'default') : 'default';
+    return FROZEN_DAILY_LS + '_' + h;
+  }
+
+  function clearFrozenDailyCache(){
+    frozenDailyCache = null;
+    frozenDailyCacheHost = '';
+  }
+  window.clearFrozenDailyCache = clearFrozenDailyCache;
 
   function loadFrozenDailyCache(){
-    if (frozenDailyCache) return frozenDailyCache;
+    const k = getFrozenDailyKey();
+    if (frozenDailyCache && frozenDailyCacheHost === k) return frozenDailyCache;
     try {
-      const obj = JSON.parse(localStorage.getItem(FROZEN_DAILY_LS) || '{}');
+      const obj = JSON.parse(localStorage.getItem(k) || '{}');
       frozenDailyCache = (obj && typeof obj === 'object') ? obj : {};
     } catch(e) { frozenDailyCache = {}; }
+    frozenDailyCacheHost = k;
     return frozenDailyCache;
   }
 
@@ -84,7 +98,7 @@
     if (keys.length > 90){
       for (let i = 0; i < keys.length - 90; i++) delete cache[keys[i]];
     }
-    try { localStorage.setItem(FROZEN_DAILY_LS, JSON.stringify(cache)); } catch(e) {}
+    try { localStorage.setItem(getFrozenDailyKey(), JSON.stringify(cache)); } catch(e) {}
   }
 
   function aggregateDaily(validReadings){
@@ -252,23 +266,13 @@
     const comfortNow = (liveT >= 20.0 && liveT <= 26.0 && liveH >= 30.0 && liveH <= 60.0);
 
     // Count individual-reading compliance too (so even 1-day views always show a real %)
+    const agg = aggregateDaily(entries);
     let readingCompliant = 0, readingTotal = 0;
-    const byDay = new Map();
-    for (const e of entries){
-      if (typeof e.epochMs !== 'number' || !Number.isFinite(e.temp) || !Number.isFinite(e.hum)) continue;
-      readingTotal++;
-      if (e.temp >= 20.0 && e.temp <= 26.0 && e.hum >= 30.0 && e.hum <= 60.0) readingCompliant++;
-      const dk = localDayKeyFromMs(e.epochMs);
-      let b = byDay.get(dk);
-      if (!b){ b = { day: dk, tSum: 0, hSum: 0, ahSum: 0, n: 0 }; byDay.set(dk, b); }
-      b.tSum += e.temp;
-      b.hSum += e.hum;
-      b.ahSum += calcAbsoluteHumidity(e.temp, e.hum);
-      b.n++;
-    }
-    const days = Array.from(byDay.values())
-      .sort((a, b) => a.day.localeCompare(b.day))
-      .map(b => ({ day: b.day, t: b.tSum / b.n, h: b.hSum / b.n, ah: b.ahSum / b.n, n: b.n }));
+    const days = agg.map(d => {
+      readingTotal += d.n;
+      readingCompliant += (d.okN || 0);
+      return { day: d.day, t: d.t, h: d.h, ah: d.ah, n: d.n };
+    });
 
     // 4. Comfort Zone Compliance (%) — ASHRAE 55 (20..26°C AND 30..60% RH)
     let compliantDays = 0;
@@ -538,11 +542,11 @@
     return '<div class="intel-viz-box">' +
       '<div class="intel-viz-title"><span>Comfort &amp; Mold Zone Map (Temp vs RH)</span><span>● Live: ' + data.live.temp + '°C / ' + data.live.hum + '%</span></div>' +
       '<svg class="intel-viz-svg" viewBox="0 0 ' + W + ' ' + H + '">' +
-        '<rect x="' + padL + '" y="' + padT + '" width="' + pw + '" height="' + ph + '" rx="6" fill="rgba(255,255,255,0.02)" stroke="rgba(148,163,184,0.18)"/>' +
-        '<rect x="' + mx1.toFixed(1) + '" y="' + my1.toFixed(1) + '" width="' + (mx2 - mx1).toFixed(1) + '" height="' + (my2 - my1).toFixed(1) + '" fill="rgba(251,113,133,0.15)" stroke="rgba(251,113,133,0.45)" stroke-dasharray="3 2"/>' +
-        '<text x="' + (mx1 + 4).toFixed(1) + '" y="' + (my1 + 11).toFixed(1) + '" fill="#FB7185" font-size="8.5" font-family="IBM Plex Mono,monospace">Mold Risk</text>' +
-        '<rect x="' + cx1.toFixed(1) + '" y="' + cy1.toFixed(1) + '" width="' + (cx2 - cx1).toFixed(1) + '" height="' + (cy2 - cy1).toFixed(1) + '" fill="rgba(74,222,128,0.16)" stroke="rgba(74,222,128,0.65)"/>' +
-        '<text x="' + (cx1 + 4).toFixed(1) + '" y="' + (cy1 + 11).toFixed(1) + '" fill="#4ADE80" font-size="8.5" font-family="IBM Plex Mono,monospace">Comfort</text>' +
+        '<rect x="' + padL + '" y="' + padT + '" width="' + pw + '" height="' + ph + '" rx="6" fill="var(--panel-2)" stroke="var(--border)"/>' +
+        '<rect x="' + mx1.toFixed(1) + '" y="' + my1.toFixed(1) + '" width="' + (mx2 - mx1).toFixed(1) + '" height="' + (my2 - my1).toFixed(1) + '" fill="rgba(251,113,133,0.15)" stroke="var(--err)" stroke-dasharray="3 2"/>' +
+        '<text x="' + (mx1 + 4).toFixed(1) + '" y="' + (my1 + 11).toFixed(1) + '" fill="var(--err)" font-size="8.5" font-family="IBM Plex Mono,monospace">Mold Risk</text>' +
+        '<rect x="' + cx1.toFixed(1) + '" y="' + cy1.toFixed(1) + '" width="' + (cx2 - cx1).toFixed(1) + '" height="' + (cy2 - cy1).toFixed(1) + '" fill="rgba(74,222,128,0.16)" stroke="var(--ok)"/>' +
+        '<text x="' + (cx1 + 4).toFixed(1) + '" y="' + (cy1 + 11).toFixed(1) + '" fill="var(--ok)" font-size="8.5" font-family="IBM Plex Mono,monospace">Comfort</text>' +
         trail +
         '<circle cx="' + lx.toFixed(1) + '" cy="' + ly.toFixed(1) + '" r="7" fill="' + liveCol + '" opacity="0.22"/>' +
         '<circle cx="' + lx.toFixed(1) + '" cy="' + ly.toFixed(1) + '" r="4" fill="' + liveCol + '" stroke="#FFFFFF" stroke-width="1.3"/>' +
@@ -683,7 +687,7 @@
     if (!summaryEl || !detailEl) return;
 
     const espOnline = (lastDeviceOnline === true);
-    const localCalc = computeAllSevenMetrics(typeof getValidSorted === 'function' ? getValidSorted() : []);
+    const localCalc = overrideObj ? null : computeAllSevenMetrics(typeof getValidSorted === 'function' ? getValidSorted() : []);
     let data = overrideObj || null;
     let srcLabel = 'Waiting', srcCls = '';
 
@@ -691,6 +695,14 @@
       if (espOnline && lastCloudAnalytics && lastCloudAnalytics.computedBy === 'esp32'){
         data = Object.assign({}, lastCloudAnalytics);
         if (localCalc){
+          // Prefer whichever live snapshot has the newer timestamp
+          const espTs = Number(data.updatedAt || data.computedAt || 0);
+          const espMs = espTs > 1e12 ? espTs : espTs * 1000;
+          const locTs = Number(localCalc.updatedAt || localCalc.computedAt || 0);
+          const locMs = locTs > 1e12 ? locTs : locTs * 1000;
+          if (localCalc.live && locMs > espMs) {
+            data.live = localCalc.live;
+          }
           // Always attach dailySeries & readingPct for rich visuals + accurate single-day %
           data.dailySeries = localCalc.dailySeries;
           data.comfort = Object.assign({}, data.comfort, { readingPct: localCalc.comfort.readingPct });
@@ -875,7 +887,7 @@
   let activeSavedTab = 'rollup';
   const PERF_STATS_LS = 'rl_esp_perf_stats_v1';
   let lastEspPerfStats = null;
-  const GEMINI_MODELS   = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.1-flash-lite'];
+  const GEMINI_MODELS   = ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.0-flash'];
   let geminiGenerating  = false;
 
   async function fetchWithTimeout(url, options, timeoutMs){
@@ -908,7 +920,7 @@
   function getCachedGeminiModel(){
     try {
       const m = (localStorage.getItem(GEMINI_MODEL_LS) || '').trim();
-      if (m && !/^gemini-2\.5-flash/i.test(m)) return m;
+      if (m) return m;
     } catch(e) {}
     return '';
   }
@@ -1186,7 +1198,7 @@
       const cloud = await fetchCloudClimateRollup();
       const existing = cloud || lastClimateRollup || loadLocalClimateRollup();
       const ageMs = existing && existing.updatedAt ? (Date.now() - Number(existing.updatedAt)) : Infinity;
-      const espOnline = isEspOnlineForAnalytics();
+      const espOnline = (typeof lastDeviceOnline !== 'undefined' && lastDeviceOnline === true);
       if (!force && existing && espOnline && ageMs < (ROLLUP_INTERVAL_MS + 5 * 60 * 1000)){
         lastClimateRollup = existing;
         return existing;
@@ -1236,11 +1248,27 @@
 
   async function saveBriefToHistory(briefObj){
     if (!briefObj || !briefObj.text) return;
-    let list = loadBriefHistoryLocal().filter(x => x && x.generatedAt !== briefObj.generatedAt);
+    const host = getHost();
+    let baseList = loadBriefHistoryLocal();
+    if (host) {
+      try {
+        const res = await fetchWithTimeout(appendAuthParam('https://' + host + '/dailyBriefHistory.json'), { cache: 'no-store' }, 4000);
+        if (res.ok) {
+          const cloudArr = await res.json();
+          if (Array.isArray(cloudArr)) {
+            const byTs = new Map();
+            for (const x of [...cloudArr, ...baseList]) {
+              if (x && x.generatedAt) byTs.set(x.generatedAt, x);
+            }
+            baseList = Array.from(byTs.values()).sort((a, b) => Number(b.generatedAt || 0) - Number(a.generatedAt || 0));
+          }
+        }
+      } catch(e) {}
+    }
+    let list = baseList.filter(x => x && x.generatedAt !== briefObj.generatedAt);
     list.unshift(briefObj);
     list = list.slice(0, 14);
     try { localStorage.setItem(BRIEF_HISTORY_LS, JSON.stringify(list)); } catch(e) {}
-    const host = getHost();
     if (!host) return;
     try {
       await fetch('https://' + host + '/dailyBriefHistory.json' + getFbAuthParam(), {
@@ -1719,11 +1747,23 @@
     // Prefer ESP32's pre-compiled /hourly48h.json directly so we don't re-scan raw logs!
     let twoDayPayload;
     if (espHourly48h && Array.isArray(espHourly48h.hourly48h) && espHourly48h.hourly48h.length > 0){
+      const tzOffsetMin = -new Date().getTimezoneOffset();
+      const tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || ('UTC' + (tzOffsetMin >= 0 ? '+' : '') + (tzOffsetMin / 60));
+      const localHourly = espHourly48h.hourly48h.map(b => {
+        if (!b || typeof b !== 'object') return b;
+        const copy = Object.assign({}, b);
+        if (typeof b.hourNum === 'number') {
+          const d = new Date(b.hourNum * 3600 * 1000);
+          copy.localHour = d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+        }
+        return copy;
+      });
       twoDayPayload = {
         source: espHourly48h.computedBy || 'esp32',
-        readingCount48h: espHourly48h.readingCount48h || espHourly48h.hourly48h.length,
-        hoursCount: espHourly48h.hoursCount || espHourly48h.hourly48h.length,
-        hourly48h: espHourly48h.hourly48h
+        timezone: tzName,
+        readingCount48h: espHourly48h.readingCount48h || localHourly.length,
+        hoursCount: espHourly48h.hoursCount || localHourly.length,
+        hourly48h: localHourly
       };
     } else {
       twoDayPayload = buildTwoDayRoomSnapshot(validReadings, data);

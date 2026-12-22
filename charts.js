@@ -98,12 +98,14 @@
       // fresh setAnchor() call above (existing anchor still covers them)
       // and is a no-op for absolute entries, which already have epochMs
       // set from parseEntries() and so never hit the undefined check.
+      let staleCount = 0;
       getSorted().forEach(e => {
         if (e.epochMs === undefined){
           e.epochMs = anchorEpoch(e.key);
-          if (e.epochMs === null) staleFromPriorBoot++;
         }
+        if (e.epochMs === null) staleCount++;
       });
+      staleFromPriorBoot = staleCount;
 
       // Firebase being reachable and the SENSOR actively reporting are two
       // different facts -- fetchReadings() can succeed every poll (Firebase
@@ -248,7 +250,7 @@
   }
 
   async function applyRangeSelection(){
-    userZoomedY = false;
+    userZoomedYMap.clear();
     if (!getValidSorted().length) return;
     const mode = document.getElementById('range-select').value;
     userHasInteracted = false;
@@ -297,14 +299,14 @@
     // wider range will look identical to this one until more data comes in.
     let note = null;
     if (stillMore) note = 'showing available history only';
-    else if (cutoff > -Infinity && noMoreHistory && (end - start) < (now - domainStart) * 0.9){
+    else if (cutoff > -Infinity && noMoreHistory && (end - start) < (now - cutoff) * 0.9){
       note = 'only ' + formatSpan(end - start) + ' of readings logged so far';
     }
     setChartDomain(start, end, note);
   }
 
   function resetView(){
-    userZoomedY = false;
+    userZoomedYMap.clear();
     // resetZoom() clears any y-axis zoom/pan (vertical zoom is per-chart and
     // isn't touched by applyRangeSelection, which only manages the shared
     // x/time domain), then applyRangeSelection puts the time range back.
@@ -365,7 +367,7 @@
     const gaps = [];
     for (let i = 1; i < visible.length; i++){
       const d = visible[i].epochMs - visible[i - 1].epochMs;
-      if (d > GAP_THRESHOLD_MS){
+      if (d > getGapThresholdMs()){
         gaps.push({ start: visible[i - 1].epochMs, end: visible[i].epochMs });
       }
     }
@@ -549,6 +551,7 @@
   const hwEventsOverlayPlugin = {
     id: 'hwEventsOverlay',
     afterDatasetsDraw(chart){
+      if (chart && chart.canvas && (chart.canvas.id === 'chart-batt-pct' || chart.canvas.id === 'chart-batt-volt')) return;
       const evs = window.hwEventsList;
       if (!Array.isArray(evs) || !evs.length) return;
       const { ctx, chartArea, scales: { x } } = chart;
@@ -818,6 +821,8 @@
     const lbl = document.getElementById('theme-toggle-label');
     if (lbl) lbl.textContent = next === 'kinetic' ? 'Kinetic' : (next === 'atelier' ? 'Atelier' : 'Obsidian');
     updateChartsTheme();
+    if (typeof updateHeroOverview === 'function') updateHeroOverview();
+    if (typeof window.renderSelectedChaosRun === 'function') window.renderSelectedChaosRun();
   }
 
   function toggleTheme(){
@@ -1017,10 +1022,10 @@
     return grad;
   }
 
-  let userZoomedY = false;
+  const userZoomedYMap = new WeakMap();
 
   function applyYAxisBounds(chart, pts, outdoorPts, minSpan, clampLo, clampHi){
-    if (userZoomedY) return;
+    if (chart && userZoomedYMap.get(chart)) return;
     let lo = Infinity, hi = -Infinity;
     const scan = (arr) => {
       if (!arr) return;
@@ -1086,8 +1091,9 @@
   function formatHoursRemaining(hours){
     if (!Number.isFinite(hours) || hours < 0) return { val: '—', unit: 'h' };
     if (hours >= 48){
-      const d = Math.floor(hours / 24);
-      const h = Math.round(hours - d * 24);
+      const totalH = Math.round(hours);
+      const d = Math.floor(totalH / 24);
+      const h = totalH % 24;
       return { val: d + 'd ' + h, unit: 'h' };
     }
     return { val: hours >= 10 ? hours.toFixed(0) : hours.toFixed(1), unit: 'h' };
@@ -1223,7 +1229,7 @@
       }
     }
 
-    const useLive = liveBatt && liveBatt.valid && (!latest || (typeof latest.bv !== 'number'));
+    const useLive = liveBatt && liveBatt.valid && ((typeof lastDeviceOnline !== 'undefined' && lastDeviceOnline) || !latest || (typeof latest.bv !== 'number'));
     const bv = useLive ? Number(liveBatt.v) : (latest && typeof latest.bv === 'number' ? latest.bv : null);
     const bp = useLive ? Number(liveBatt.pct) : (latest && typeof latest.bp === 'number' ? latest.bp : null);
     const wv = (liveBatt && typeof liveBatt.wallV === 'number' && !latest) ? Number(liveBatt.wallV)
@@ -1407,8 +1413,9 @@
   function onViewChanged({ chart }){
     const yScale = chart && chart.scales && chart.scales.y;
     if (yScale && chart._autoYMin !== undefined && chart._autoYMax !== undefined){
-      if (Math.abs(yScale.min - chart._autoYMin) > 0.15 || Math.abs(yScale.max - chart._autoYMax) > 0.15){
-        userZoomedY = true;
+      const yEps = (chart.canvas && chart.canvas.id === 'chart-batt-volt') ? 0.02 : 0.15;
+      if (Math.abs(yScale.min - chart._autoYMin) > yEps || Math.abs(yScale.max - chart._autoYMax) > yEps){
+        userZoomedYMap.set(chart, true);
       }
     }
     clearTimeout(viewChangeTimer);
@@ -1756,7 +1763,9 @@
     if (typeof stopStatusSse === 'function') stopStatusSse();
     lastFetchedStatus = null; lastKnownDeviceIp = ''; stagedPowerMode = null;
     lastCloudPanelSig = ''; window._lastRenderedLinkIp = '';
-    ['cloud-health-list', 'cloud-wifi-list', 'cloud-telemetry-body', 'cloud-storage-body'].forEach(id => {
+    if (typeof window.clearFrozenDailyCache === 'function') window.clearFrozenDailyCache();
+    window.hwEventsList = [];
+    ['cloud-health-list', 'cloud-wifi-list', 'cloud-storage-body', 'c3-portal-links'].forEach(id => {
       const el = document.getElementById(id);
       if (el) el.innerHTML = '';
     });
@@ -1765,9 +1774,14 @@
     document.getElementById('temp-age').textContent = 'no data yet';
     document.getElementById('hum-age').textContent = 'no data yet';
     document.getElementById('device-status-row').style.display = 'none';
-    document.getElementById('dash-links').innerHTML = '';
+    const dashEl = document.getElementById('dash-links');
+    if (dashEl) dashEl.innerHTML = '';
     showEmptyState();
     fetchReadings();
+    if (typeof fetchStatus === 'function') fetchStatus();
+    if (typeof window.refreshC3Section === 'function') window.refreshC3Section();
+    if (typeof window.fetchHwEvents === 'function') window.fetchHwEvents();
+    if (typeof window.fetchChaosLabRuns === 'function') window.fetchChaosLabRuns(false);
   });
 
   // ---------- Firmware / OTA (2-repo GitHub Actions integration) ----------

@@ -4,7 +4,7 @@
  * Features:
  *   - Shares the exact same secrets.h as Room Logger (saved Wi-Fi networks, static IP presets,
  *     Firebase RTDB host/auth, and admin credentials).
- *   - Hosts its own local web server (port 80 + http://c3mini.local):
+ *   - Hosts its own local web server (port 80):
  *       /          -> Live status, Blue LED toggle, All-Pins 3.3V multimeter tester
  *       /wifi      -> View, add, and remove saved Wi-Fi networks (persisted in LittleFS)
  *       /update    -> Direct .bin firmware upload (no ESP Hub required) + Flash from URL
@@ -53,9 +53,9 @@
   };
 #endif
 
-#define C3_FW_VERSION "2.1.1"
-#define C3_FW_BUILD   7
-#define FW_NAME       C3_FW_VERSION "#7"
+#define C3_FW_VERSION "2.3.0"
+#define C3_FW_BUILD   9
+#define FW_NAME       C3_FW_VERSION "#9"
 #define LED_PIN       8         // ESP32-C3 Super Mini onboard blue LED (active LOW)
 #define ESPNOW_MAGIC  0xE5
 #define OTA_CHUNK_MAX 224
@@ -113,7 +113,7 @@ static String currentGhBranch     = "main";
 // Direct Wi-Fi Cloud OTA state (published live to /c3Status.json)
 static String otaState            = "idle"; // idle | checking | downloading | flashing | ok | error
 static int    otaPct              = 0;
-static String otaMsg              = "Up to date (auto-checks GitHub every 10 min)";
+static String otaMsg              = "Checking GitHub for updates...";
 static int    otaTargetBuild      = 0;
 static unsigned long lastGhCheckMs   = 0;
 static unsigned long lastCmdPollMs   = 0;
@@ -127,6 +127,7 @@ static unsigned long lastFbPublishMs = 0;
 static unsigned long lastWifiRetryMs = 0;
 
 // ESP-NOW state
+static portMUX_TYPE  c3RxMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool rxReady = false;
 static EspNowPacket  rxPkt;
 static uint8_t       rxMac[6] = {0};
@@ -173,7 +174,8 @@ static String jsonEsc(const String& s) {
     else if (c == '"') o += "\\\"";
     else if (c == '\n') o += "\\n";
     else if (c == '\r') o += "\\r";
-    else o += c;
+    else if (c == '\t') o += "\\t";
+    else if ((uint8_t)c >= 0x20) o += c;
   }
   return o;
 }
@@ -207,6 +209,11 @@ static void applyAllPinsTest(bool high) {
   pinTestHigh = high;
   for (size_t i = 0; i < ALL_TEST_PIN_COUNT; i++) {
     uint8_t p = ALL_TEST_PINS[i];
+    if (p == 9 || p == 20 || p == 21) {
+      // GPIO 9 is BOOT button to GND; GPIO 20/21 are UART0 RX/TX — use safe INPUT_PULLUP instead of hard OUTPUT HIGH
+      pinMode(p, high ? INPUT_PULLUP : INPUT);
+      continue;
+    }
     pinMode(p, OUTPUT);
     if (high) {
       digitalWrite(p, HIGH);
@@ -221,7 +228,7 @@ static void applyPowerPreset(const String& preset) {
   if (preset == "low") {
     currentPowerPreset = "low";
     setCpuFrequencyMhz(80);
-    WiFi.setSleep(true);
+    WiFi.setSleep(!espNowReady);
   } else {
     currentPowerPreset = "normal";
     setCpuFrequencyMhz(160);
@@ -229,7 +236,7 @@ static void applyPowerPreset(const String& preset) {
   }
 }
 
-// ---------------- Persistence (NVS + LittleFS Wi-Fi list) ----------------
+// ---------------- Persistence (NVS Settings + Wi-Fi list) ----------------
 
 static void loadSettings() {
   prefs.begin("c3node", true);
@@ -257,19 +264,29 @@ static void saveSettings() {
   prefs.end();
 }
 
-static void saveWifiNetworksToDisk() {
+static String sanitizeTabField(String s) {
+  s.replace("\t", " ");
+  s.replace("\n", "");
+  s.replace("\r", "");
+  return s;
+}
+
+static bool saveWifiNetworksToDisk() {
   String blob;
   for (size_t i = 0; i < wifiNetworks.size(); i++) {
     const WifiEntry& e = wifiNetworks[i];
-    blob += e.ssid + "\t" + e.password + "\t" + ipToStr(e.staticIP) + "\t" +
+    blob += sanitizeTabField(e.ssid) + "\t" + sanitizeTabField(e.password) + "\t" + ipToStr(e.staticIP) + "\t" +
             ipToStr(e.gateway) + "\t" + ipToStr(e.subnet) + "\t" + ipToStr(e.dns) + "\n";
   }
   prefs.begin("c3node", false);
-  prefs.putString("wifiList", blob);
+  size_t written = prefs.putString("wifiList", blob);
   prefs.end();
+  if (blob.length() > 0 && written == 0) {
+    Serial.println("[NVS] WARNING: Failed to persist wifiList to NVS");
+    return false;
+  }
+  return true;
 }
-
-static void rebuildWifiMulti() {}
 
 static void loadWifiNetworksFromDisk() {
   wifiNetworks.clear();
@@ -337,15 +354,30 @@ static bool tryConnectEntry(const void* entryPtr) {
 static bool connectToSavedWifi() {
   if (wifiNetworks.empty()) return false;
   WiFi.mode(WIFI_STA);
+  // Scan visible SSIDs first (~1.5s) so offline reconnects do not block 20 x 7s = 140s
+  int found = WiFi.scanNetworks(false, false, false, 200);
   if (preferredSsid.length() > 0) {
     for (size_t i = 0; i < wifiNetworks.size(); i++) {
-      if (wifiNetworks[i].ssid == preferredSsid && tryConnectEntry(&wifiNetworks[i])) return true;
+      if (wifiNetworks[i].ssid == preferredSsid && tryConnectEntry(&wifiNetworks[i])) {
+        WiFi.scanDelete();
+        return true;
+      }
     }
   }
-  for (size_t i = 0; i < wifiNetworks.size(); i++) {
-    if (wifiNetworks[i].ssid == preferredSsid) continue;
-    if (tryConnectEntry(&wifiNetworks[i])) return true;
+  if (found > 0) {
+    for (size_t i = 0; i < wifiNetworks.size(); i++) {
+      if (wifiNetworks[i].ssid == preferredSsid) continue;
+      bool visible = false;
+      for (int s = 0; s < found; s++) {
+        if (WiFi.SSID(s) == wifiNetworks[i].ssid) { visible = true; break; }
+      }
+      if (visible && tryConnectEntry(&wifiNetworks[i])) {
+        WiFi.scanDelete();
+        return true;
+      }
+    }
   }
+  WiFi.scanDelete();
   return false;
 }
 
@@ -366,7 +398,7 @@ static bool publishC3StatusToFirebase() {
   json += "\"name\":\"" + jsonEsc(currentDeviceName) + "\",";
   json += "\"ip\":\"" + ipStr + "\",";
   json += "\"url\":\"" + urlStr + "\",";
-  json += "\"mdns\":\"http://c3mini.local/\",";
+  json += "\"ghBranch\":\"" + jsonEsc(currentGhBranch) + "\",";
   json += "\"ssid\":\"" + jsonEsc(WiFi.SSID()) + "\",";
   json += "\"rssi\":" + String(WiFi.RSSI()) + ",";
   json += "\"channel\":" + String(WiFi.channel()) + ",";
@@ -473,7 +505,6 @@ static bool performDirectHttpsOta(const String& url, int targetBld) {
   otaState = "flashing";
   otaPct = 5;
   otaMsg = "Downloading & flashing (" + String(totalLen > 0 ? totalLen / 1024 : 0) + " KB)...";
-  publishC3StatusToFirebase();
 
   WiFiClient* st = http.getStreamPtr();
   uint8_t buf[2048];
@@ -504,12 +535,11 @@ static bool performDirectHttpsOta(const String& url, int targetBld) {
         if (totalLen > 0) {
           int pct = (int)((written * 100UL) / (size_t)totalLen);
           if (pct > 99) pct = 99;
-          int step = pct / 25; // publish at 25%, 50%, 75%
+          int step = pct / 25;
           if (step > lastReportedStep && step < 4) {
             lastReportedStep = step;
             otaPct = pct;
             otaMsg = "Flashing " + String(pct) + "% (" + String(written / 1024) + "/" + String(totalLen / 1024) + " KB)";
-            publishC3StatusToFirebase();
           }
         }
       }
@@ -850,13 +880,20 @@ static String pageShell(const String& title, const String& bodyHtml) {
   return h;
 }
 
+static bool ensureAuth() {
+  if (server.authenticate(OTA_USERNAME_DEFAULT, OTA_PASSWORD_DEFAULT)) return true;
+  server.requestAuthentication(DIGEST_AUTH, "ESP32-C3 Super Mini");
+  return false;
+}
+
 static void handleRoot() {
+  if (!ensureAuth()) return;
   bool conn = (WiFi.status() == WL_CONNECTED);
   String ipStr = conn ? WiFi.localIP().toString() : "Offline";
   String urlStr = conn ? ("http://" + ipStr + "/") : "Not connected";
   String b = "<h2>" + htmlEsc(currentDeviceName) + "</h2>";
   b += "<div class='card'>";
-  b += "<div class='row'><span>Website URL</span><b><a href='" + htmlEsc(urlStr) + "' style='color:#38bdf8;'>" + htmlEsc(urlStr) + "</a></b></div>";
+  b += "<div class='row'><span>Website URL</span><b>" + (conn ? ("<a href='" + htmlEsc(urlStr) + "' style='color:#38bdf8;'>" + htmlEsc(urlStr) + "</a>") : String("Not connected")) + "</b></div>";
   b += "<div class='row'><span>Wi-Fi SSID</span><b>" + htmlEsc(conn ? WiFi.SSID() : "Disconnected") + "</b></div>";
   b += "<div class='row'><span>Signal / Channel</span><b>" + (conn ? (String(WiFi.RSSI()) + " dBm · Ch " + String(WiFi.channel())) : "—") + "</b></div>";
   b += "<div class='row'><span>MAC Address</span><b>" + WiFi.macAddress() + "</b></div>";
@@ -892,6 +929,7 @@ static void handleRoot() {
 }
 
 static void handleWifiPage() {
+  if (!ensureAuth()) return;
   String b = "<h2>Wi-Fi Settings</h2>";
   b += "<div class='card'><b>Saved Networks (" + String(wifiNetworks.size()) + ")</b>";
   if (wifiNetworks.empty()) {
@@ -925,8 +963,9 @@ static void handleWifiPage() {
 }
 
 static void handleWifiAdd() {
-  String ssid = server.arg("ssid"); ssid.trim();
-  String pass = server.arg("pass");
+  if (!ensureAuth()) return;
+  String ssid = sanitizeTabField(server.arg("ssid")); ssid.trim();
+  String pass = sanitizeTabField(server.arg("pass"));
   if (!ssid.length()) { server.send(400, "text/plain", "SSID required"); return; }
   WifiEntry e;
   e.ssid     = ssid;
@@ -935,41 +974,53 @@ static void handleWifiAdd() {
   e.gateway  = parseIpOrZero(server.arg("gw"));
   e.subnet   = parseIpOrZero(server.arg("sn"));
   e.dns      = parseIpOrZero(server.arg("dns"));
-  if ((uint32_t)e.staticIP != 0 && (uint32_t)e.subnet == 0) e.subnet = IPAddress(255, 255, 255, 0);
+  if ((uint32_t)e.staticIP != 0) {
+    if ((uint32_t)e.gateway == 0) { server.send(400, "text/plain", "Gateway required when Static IP is set"); return; }
+    if ((uint32_t)e.subnet == 0) e.subnet = IPAddress(255, 255, 255, 0);
+  }
 
   bool replaced = false;
   for (size_t i = 0; i < wifiNetworks.size(); i++) {
     if (wifiNetworks[i].ssid == ssid) { wifiNetworks[i] = e; replaced = true; break; }
   }
-  if (!replaced && (int)wifiNetworks.size() < MAX_WIFI_NETS) wifiNetworks.push_back(e);
+  if (!replaced) {
+    if ((int)wifiNetworks.size() >= MAX_WIFI_NETS) {
+      server.send(400, "text/plain", "Saved Wi-Fi list full (max 20)");
+      return;
+    }
+    wifiNetworks.push_back(e);
+  }
   if (server.arg("pref") == "1") { preferredSsid = ssid; saveSettings(); }
   saveWifiNetworksToDisk();
-  rebuildWifiMulti();
   server.sendHeader("Location", "/wifi");
   server.send(303);
+  delay(150);
   connectToSavedWifi();
   publishC3StatusToFirebase();
 }
 
 static void handleWifiRemove() {
-  int idx = server.arg("idx").toInt();
+  if (!ensureAuth()) return;
+  String rawIdx = server.arg("idx"); rawIdx.trim();
+  if (!server.hasArg("idx") || !rawIdx.length() || !isDigit(rawIdx[0])) { server.send(400, "text/plain", "Invalid index"); return; }
+  int idx = rawIdx.toInt();
   if (idx >= 0 && idx < (int)wifiNetworks.size()) {
     if (wifiNetworks[idx].ssid == preferredSsid) { preferredSsid = ""; saveSettings(); }
     wifiNetworks.erase(wifiNetworks.begin() + idx);
     saveWifiNetworksToDisk();
-    rebuildWifiMulti();
   }
   server.sendHeader("Location", "/wifi");
   server.send(303);
 }
 
 static void handleUpdatePage() {
+  if (!ensureAuth()) return;
   String b = "<h2>Direct Firmware Upload (No Hub Needed)</h2>";
   b += "<div class='card'><b>1. Upload compiled .bin file</b>"
        "<form id='uf'><input type='file' id='bf' accept='.bin' required>"
        "<input type='submit' value='Upload &amp; Flash C3'></form>"
        "<pre id='upOut'>Select a compiled ESP32-C3 .bin file.</pre>"
-       "<small>Board: ESP32C3 Dev Module · Partition: Minimal SPIFFS (1.9MB APP with OTA). Current: <b>" FW_NAME "</b>.</small>"
+       "<small>Board: ESP32C3 Dev Module · Fits default 1.25 MB OTA slot (or Minimal SPIFFS 1.9 MB). Current: <b>" FW_NAME "</b>.</small>"
        "</div>";
 
   b += "<div class='card'><b>2. Flash directly from GitHub / HTTPS URL</b>"
@@ -1000,6 +1051,7 @@ static void handleUpdatePage() {
 static void handleUpdateUpload() {
   HTTPUpload& up = server.upload();
   if (up.status == UPLOAD_FILE_START) {
+    if (!ensureAuth()) { httpOtaFailed = true; httpOtaMsg = "Auth required"; return; }
     httpOtaFailed = false;
     httpOtaError = "";
     digitalWrite(LED_PIN, LOW);
@@ -1011,6 +1063,7 @@ static void handleUpdateUpload() {
     if (Update.write(up.buf, up.currentSize) != up.currentSize) {
       httpOtaFailed = true;
       httpOtaError = Update.errorString();
+      Update.abort();
     }
   } else if (up.status == UPLOAD_FILE_END && !httpOtaFailed) {
     if (!Update.end(true)) {
@@ -1025,6 +1078,7 @@ static void handleUpdateUpload() {
 }
 
 static void handleUpdateFinish() {
+  if (!ensureAuth()) return;
   digitalWrite(LED_PIN, ledUserOn ? LOW : HIGH);
   if (httpOtaFailed) {
     server.send(500, "text/plain", "OTA failed: " + httpOtaError);
@@ -1036,6 +1090,7 @@ static void handleUpdateFinish() {
 }
 
 static void handleUpdateFromUrl() {
+  if (!ensureAuth()) return;
   String url = server.arg("url"); url.trim();
   if (!url.startsWith("https://")) { server.send(400, "text/plain", "URL must start with https://"); return; }
   WiFiClientSecure client;
@@ -1065,11 +1120,12 @@ static void handleUpdateFromUrl() {
 }
 
 static void handleFirebasePage() {
+  if (!ensureAuth()) return;
   String b = "<h2>Firebase &amp; Device Presets</h2>";
   b += "<div class='card'><form method='POST' action='/firebase'>"
        "<label>Device Name</label><input type='text' name='name' value='" + htmlEsc(currentDeviceName) + "'>"
        "<label>Firebase RTDB Host</label><input type='text' name='host' value='" + htmlEsc(currentFirebaseHost) + "' placeholder='your-db.firebaseio.com'>"
-       "<label>Firebase Auth Token (optional)</label><input type='password' name='auth' value='" + htmlEsc(currentFirebaseAuth) + "'>"
+       "<label>Firebase Auth Token (" + String(currentFirebaseAuth.length() ? "saved — leave blank to keep" : "optional") + ")</label><input type='password' name='auth' placeholder='Enter new token or leave blank'>"
               "<label>GitHub Repo (Auto-OTA)</label><input type='text' name='ghRepo' value='" + htmlEsc(currentGhRepo) + "' placeholder='owner/repo'>"
        "<label>GitHub Branch</label><input type='text' name='ghBranch' value='" + htmlEsc(currentGhBranch) + "' placeholder='main'>"
        "<label>Power Preset</label><select name='pwr'>"
@@ -1082,10 +1138,12 @@ static void handleFirebasePage() {
 }
 
 static void handleFirebaseSave() {
+  if (!ensureAuth()) return;
   String n = server.arg("name"); n.trim();
   if (n.length()) currentDeviceName = n;
   currentFirebaseHost = cleanHost(server.arg("host"));
-  currentFirebaseAuth = server.arg("auth");
+  String newAuth = server.arg("auth"); newAuth.trim();
+  if (newAuth.length()) currentFirebaseAuth = newAuth;
   String gr = server.arg("ghRepo"); gr.trim(); if (gr.length()) currentGhRepo = gr;
   String gb = server.arg("ghBranch"); gb.trim(); if (gb.length()) currentGhBranch = gb;
   applyPowerPreset(server.arg("pwr"));
@@ -1106,19 +1164,23 @@ static void setupWebServer() {
   server.on("/firebase", HTTP_GET, handleFirebasePage);
   server.on("/firebase", HTTP_POST, handleFirebaseSave);
   server.on("/api/led", HTTP_POST, []() {
+    if (!ensureAuth()) return;
     bool on = (server.arg("on") == "1");
     applyBlueLed(on);
     server.send(200, "text/plain", String(on ? "LED:ON" : "LED:OFF") + " | PINS:" + String(pinTestHigh ? "3.3V" : "0V"));
   });
   server.on("/api/pins-hi", HTTP_POST, []() {
+    if (!ensureAuth()) return;
     applyAllPinsTest(true);
-    server.send(200, "text/plain", "PINS:3.3V (GPIO 0-10,20,21 HIGH) | LED:OFF");
+    server.send(200, "text/plain", "PINS:3.3V (GPIO 0-8,10 HIGH; GPIO 9,20,21 INPUT_PULLUP) | LED:OFF");
   });
   server.on("/api/pins-lo", HTTP_POST, []() {
+    if (!ensureAuth()) return;
     applyAllPinsTest(false);
-    server.send(200, "text/plain", "PINS:0V (GPIO 0-7,9,10,20,21 LOW) | LED:" + String(ledUserOn ? "ON" : "OFF"));
+    server.send(200, "text/plain", "PINS:0V (GPIO 0-7,10 LOW; GPIO 9,20,21 INPUT) | LED:" + String(ledUserOn ? "ON" : "OFF"));
   });
   server.on("/api/fb-sync", HTTP_POST, []() {
+    if (!ensureAuth()) return;
     bool ok = publishC3StatusToFirebase();
     server.send(ok ? 200 : 500, "text/plain", lastFbResult);
   });
@@ -1163,11 +1225,11 @@ void loop() {
   if (rxReady) {
     EspNowPacket localPkt;
     uint8_t localMac[6];
-    noInterrupts();
+    portENTER_CRITICAL(&c3RxMux);
     memcpy(&localPkt, &rxPkt, sizeof(EspNowPacket));
     memcpy(localMac, rxMac, 6);
     rxReady = false;
-    interrupts();
+    portEXIT_CRITICAL(&c3RxMux);
     handleIncomingPacket(localMac, &localPkt);
   }
 
@@ -1184,6 +1246,7 @@ void loop() {
     if (WiFi.status() == WL_CONNECTED) {
       if (!ntpStarted) { configTime(0, 0, "pool.ntp.org", "time.google.com"); ntpStarted = true; }
       if (lastFbPublishMs == 0 || (now - lastFbPublishMs >= 60000UL)) {
+        lastFbPublishMs = now;
         publishC3StatusToFirebase();
       }
       if (now - lastCmdPollMs >= 15000UL) {
@@ -1194,6 +1257,7 @@ void loop() {
         bootGhChecked = true;
         lastGhCheckMs = now;
         checkGithubForC3Update(false);
+        publishC3StatusToFirebase();
       }
     } else if (now - lastWifiRetryMs >= 30000UL) {
       lastWifiRetryMs = now;

@@ -48,8 +48,8 @@ window.hwEventsList = [];
       window.hwEventsList = normalizeHwEvents(data);
       try { localStorage.setItem(HW_EVENTS_LS, JSON.stringify(window.hwEventsList)); } catch(e) {}
       renderHwEventsCard();
-      if (typeof tempChart !== 'undefined' && tempChart) tempChart.update('none');
-      if (typeof humChart !== 'undefined' && humChart) humChart.update('none');
+      if (typeof chartTemp !== 'undefined' && chartTemp) chartTemp.update('none');
+      if (typeof chartHum !== 'undefined' && chartHum) chartHum.update('none');
     }
     return window.hwEventsList;
   }
@@ -106,11 +106,14 @@ window.hwEventsList = [];
       const sH = Math.max(2.0, Math.sqrt(b.h.reduce((a, v) => a + (v - mH) ** 2, 0) / b.h.length));
       return { hr, mT, sT, mH, sH, slopeT: 0, slopeH: 0 };
     });
-    // Merge ESP32 24h template if any hour bin is empty
+    // Merge ESP32 24h UTC template shifted into local hour bins if any hour bin is empty
     if (espUnindexedTemplate && Array.isArray(espUnindexedTemplate.hourlyTemplate24h)){
+      const tzShiftHr = Math.round(-new Date().getTimezoneOffset() / 60);
       for (const p of espUnindexedTemplate.hourlyTemplate24h){
-        if (p && tpl[p.hr] === null){
-          tpl[p.hr] = { hr: p.hr, mT: p.t, sT: 1.5, mH: p.h, sH: 5.0, slopeT: 0, slopeH: 0 };
+        if (!p || typeof p.hr !== 'number') continue;
+        const localHr = ((p.hr + tzShiftHr) % 24 + 24) % 24;
+        if (tpl[localHr] === null){
+          tpl[localHr] = { hr: localHr, mT: p.t, sT: 1.5, mH: p.h, sH: 5.0, slopeT: 0, slopeH: 0 };
         }
       }
     }
@@ -762,10 +765,13 @@ window.hwEventsList = [];
       }
       dp = nextDp;
     }
-    dp.sort((a, b) => b.score - a.score);
-    const bestStarts = dp[0].path;
+    const fullPaths = dp.filter(d => d && Array.isArray(d.path) && d.path.length === K);
+    const pool = fullPaths.length ? fullPaths : dp;
+    pool.sort((a, b) => b.score - a.score);
+    const bestStarts = (pool[0] && Array.isArray(pool[0].path)) ? pool[0].path : [];
     const out = {};
     bestStarts.forEach((t0, i) => {
+      if (!meta[i]) return;
       const m = meta[i];
       const dpConf = Math.round(Math.min(90, 70 + (K >= 8 ? 12 : 8)));
       out[m.sess.bootId] = {
@@ -922,7 +928,7 @@ window.hwEventsList = [];
 
     const espPend = Number(window._espPendingQueueCount || 0);
     const drainWarnHtml = espPend > 0
-      ? '<div class="unidx-card" style="border-color:var(--amber,#f59e0b);background:rgba(245,158,11,0.08);margin-bottom:10px;">' +
+      ? '<div class="unidx-card" style="border-color:var(--warn,#f59e0b);background:rgba(245,158,11,0.08);margin-bottom:10px;">' +
         '<div class="hw-ev-head"><span class="hw-ev-dev">⏳ Indexed Queue Still Uploading</span><span class="status-pill warn">' + espPend + ' rows left</span></div>' +
         '<div class="ota-meta" style="margin:4px 0 0;">ESP32 is still flushing real timestamped readings to Firebase. Wait until the offline queue hits <b>0</b> (then Refresh) before approving placements so backward &amp; forward anchors are complete.</div></div>'
       : '';
@@ -1124,9 +1130,9 @@ window.hwEventsList = [];
     showToast('Discarded un-indexed session ' + bootId);
   }
 
-  function triggerEspUnindexedMatch(){
+  async function triggerEspUnindexedMatch(){
     if (typeof sendCloudCommand !== 'function'){ showToast('Cloud queue unavailable'); return; }
-    sendCloudCommand({ action: 'matchUnindexed' }, 'Running un-indexed time-match baseline on ESP32…', 'home-actions');
+    await sendCloudCommand({ action: 'matchUnindexed' }, 'Running un-indexed time-match baseline on ESP32…', 'home-actions');
     setTimeout(() => { fetchUnindexedSessions(); fetchHwEvents(); }, 4500);
   }
 
@@ -1150,7 +1156,7 @@ window.hwEventsList = [];
       'In 3-4 short bullet points (starting with "- "), explain which candidate (#1, #2, or #3) best fits the diurnal temperature/humidity slope and boundary anchors, and mention any caveats so the user can approve or pick a custom time.\n\n' +
       JSON.stringify({ bootId, lastKnownEpoch: s.lastKnownEpoch, uploadEpoch: s.uploadEpoch, samplePoints: pts, mathCandidates: preds });
     try {
-      const modelId = (typeof getCachedGeminiModel === 'function' && getCachedGeminiModel()) || 'gemini-3.5-flash-lite';
+      const modelId = (typeof getCachedGeminiModel === 'function' && getCachedGeminiModel()) || 'gemini-2.5-flash-lite';
       const txt = await callGeminiModel(apiKey, modelId, prompt);
       outEl.innerHTML = (typeof formatAiBriefHtml === 'function') ? formatAiBriefHtml(txt) : escapeHtml(txt);
     } catch(err){
@@ -1165,7 +1171,7 @@ window.hwEventsList = [];
     try {
       const host = (typeof getHost === 'function') ? getHost() : '';
       const grab = async (path) => host ? await fetchJsonFast(appendAuthParam('https://' + host + path), 4500) : null;
-      const [status, hwEvents, analytics, rollup, hourly48h, perfStats, procTimings, unindexed] = await Promise.all([
+      const [status, hwEvents, analytics, rollup, hourly48h, perfStats, procTimings, unindexed, lossLedger, chaosMetrics, c3Status, briefHistory] = await Promise.all([
         grab('/status.json'),
         grab('/hwEvents.json'),
         grab('/analytics.json'),
@@ -1173,16 +1179,24 @@ window.hwEventsList = [];
         grab('/hourly48h.json'),
         grab('/perfStats.json'),
         grab('/processTimings.json'),
-        grab('/unindexed.json')
+        grab('/unindexed.json'),
+        grab('/dataLossLedger.json'),
+        grab('/chaosLab/metrics.json'),
+        grab('/c3Status.json'),
+        grab('/dailyBriefHistory.json')
       ]);
       const report = {
         exportedAt: new Date().toISOString(),
-        appVersion: (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '3.18.2',
+        appVersion: (typeof APP_VERSION !== 'undefined') ? APP_VERSION : '3.30.1',
         firebaseHost: host || null,
         status: status || (typeof lastFetchedStatus !== 'undefined' ? lastFetchedStatus : null),
+        c3Status: c3Status || null,
         hwEvents: hwEvents || window.hwEventsList || [],
         unindexedSessions: unindexed || unindexedSessions || {},
         unindexedPredictions: unindexedPredictions || {},
+        dataLossLedger: lossLedger || lossLedgerItems || [],
+        chaosMetrics: chaosMetrics || null,
+        dailyBriefHistory: briefHistory || [],
         analytics: analytics || null,
         climateRollup: rollup || null,
         hourly48h: hourly48h || null,
@@ -1291,7 +1305,7 @@ window.hwEventsList = [];
     const oldEvents = vaultCache.hwEvents.filter(e => e.epoch && Number(e.epoch) * 1000 < cutoffMs);
     const oldBriefs = vaultCache.briefs.filter(b => b.generatedAt && Number(b.generatedAt) < cutoffMs);
     const oldUnidx  = vaultCache.unidxEntries.filter(([, v]) => v.uploadEpoch && Number(v.uploadEpoch) * 1000 < cutoffMs);
-    const oldCmdQ   = vaultCache.cmdQEntries.filter(([, v]) => v && v.createdAt && Number(v.createdAt) < cutoffMs);
+    const oldCmdQ   = vaultCache.cmdQEntries.filter(([, v]) => { const ts = v && Number(v.createdAt || v.ts || 0); return ts > 0 && ts < cutoffMs; });
     const oldLoss   = (vaultCache.lossEntries || []).filter(([, v]) => v && v.startEpoch && Number(v.startEpoch) * 1000 < cutoffMs);
     return {
       total: oldEvents.length + oldBriefs.length + oldUnidx.length + oldCmdQ.length + oldLoss.length,
@@ -1332,17 +1346,26 @@ window.hwEventsList = [];
     try {
       if (category === 'events' && del.oldEvents.length){
         if (!confirm('Delete ' + del.oldEvents.length + ' hardware fault/boot event(s) older than 7 days from Firebase?')) return;
-        const keep = vaultCache.hwEvents.filter(e => !del.oldEvents.includes(e));
-        const obj = {};
-        keep.forEach((e, idx) => {
-          const clean = Object.assign({}, e);
-          const key = (clean._fbKey && !clean._isLegacyArr) ? clean._fbKey : ('e_' + (clean.epoch || 0) + '_' + (clean.bootId || 'k') + '_' + idx);
-          delete clean._fbKey; delete clean._isLegacyArr;
-          obj[key] = clean;
-        });
-        await fetch('https://' + host + '/hwEvents.json' + getFbAuthParam(), {
-          method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj)
-        });
+        const keyedOld = del.oldEvents.filter(e => e._fbKey && !e._isLegacyArr);
+        if (keyedOld.length === del.oldEvents.length) {
+          const results = await Promise.all(keyedOld.map(e =>
+            fetch('https://' + host + '/hwEvents/' + encodeURIComponent(e._fbKey) + '.json' + getFbAuthParam(), { method: 'DELETE' })
+          ));
+          if (results.some(r => !r.ok)) throw new Error('Some fault event deletes failed');
+        } else {
+          const keep = vaultCache.hwEvents.filter(e => !del.oldEvents.includes(e));
+          const obj = {};
+          keep.forEach((e, idx) => {
+            const clean = Object.assign({}, e);
+            const key = (clean._fbKey && !clean._isLegacyArr) ? clean._fbKey : ('e_' + (clean.epoch || 0) + '_' + (clean.bootId || 'k') + '_' + idx);
+            delete clean._fbKey; delete clean._isLegacyArr;
+            obj[key] = clean;
+          });
+          const res = await fetch('https://' + host + '/hwEvents.json' + getFbAuthParam(), {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj)
+          });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+        }
         showToast('Deleted ' + del.oldEvents.length + ' fault events ≥7d old');
       } else if (category === 'briefs' && del.oldBriefs.length){
         if (!confirm('Delete ' + del.oldBriefs.length + ' AI brief(s) older than 7 days from Firebase?')) return;
@@ -1636,7 +1659,8 @@ window.hwEventsList = [];
       const ep1 = Math.round(valid[i - 1].epochMs / 1000);
       const ep2 = Math.round(valid[i].epochMs / 1000);
       const dt = ep2 - ep1;
-      if (dt > 300){
+      const gapSec = (typeof getGapThresholdMs === 'function') ? Math.round(getGapThresholdMs() / 1000) : 300;
+      if (dt > gapSec){
         const key = 'dl_gap_' + ep1 + '_' + ep2;
         const estPts = Math.max(1, Math.round(dt / 60) - 1);
         // Check if pending /unindexed sessions cover this gap (proof ESP WAS recording!)
@@ -1673,10 +1697,13 @@ window.hwEventsList = [];
               ? ('Unrecovered gap (' + fmtDurShort(dt) + ', ~' + estPts + ' pts missing — ESP offline/no spool)')
               : ('Outage gap (' + fmtDurShort(dt) + ') matching ' + cat.replace('_', ' '));
           }
+          const prevRow = map[key];
+          const newPts = pendingPts > 0 ? pendingPts : estPts;
+          const changed = !prevRow || prevRow.category !== cat || prevRow.pointsAffected !== newPts;
           map[key] = {
-            _key: key, _saved: map[key] ? map[key]._saved : false,
+            _key: key, _saved: changed ? false : !!prevRow._saved,
             category: cat, startEpoch: ep1, endEpoch: ep2, durationSec: dt,
-            espRecording: espRec, pointsAffected: pendingPts > 0 ? pendingPts : estPts,
+            espRecording: espRec, pointsAffected: newPts,
             bootId: '', cause: causeTxt, source: 'pwa_audit'
           };
         }
@@ -1722,7 +1749,7 @@ window.hwEventsList = [];
       const cat = it.category;
       const causeStr = String(it.cause || '');
       // Ignore false historical rtc_failure entries where RTC recovered while NTP was already recording
-      if (cat === 'rtc_failure' && causeStr.startsWith('hw-i2c OK')) continue;
+      if (cat === 'rtc_failure' && (causeStr.startsWith('hw-i2c OK') || causeStr.includes('auto-fixed via sw-i2c'))) continue;
       if (cnt[cat] !== undefined) cnt[cat]++;
       if (cat === 'recovered'){ recPts += Number(it.pointsAffected || 0); continue; }
       const sEp = Number(it.startEpoch || 0);

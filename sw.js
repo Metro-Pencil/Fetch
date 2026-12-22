@@ -7,7 +7,7 @@
 // It NEVER caches live data (*.firebaseio.com, ESP32 device paths, OTA .bin,
 // or app-version.json).
 
-const SHELL_CACHE = 'room-logger-shell-v60';
+const SHELL_CACHE = 'room-logger-shell-v63';
 const RUNTIME_CACHE = 'room-logger-runtime-v2';
 
 const PRECACHE_ASSETS = [
@@ -15,16 +15,16 @@ const PRECACHE_ASSETS = [
   'index.html',
   'manifest.json',
   'bg-backdrop.jpg',
-  'base.css?v=3.28.1',
-  'themes.css?v=3.28.1',
-  'ui.js?v=3.28.1',
-  'data.js?v=3.28.1',
-  'cloud.js?v=3.28.1',
-  'charts.js?v=3.28.1',
-  'analytics.js?v=3.28.1',
-  'recovery.js?v=3.28.1',
-  'deploy.js?v=3.28.1',
-  'chaos.js?v=3.28.1',
+  'base.css?v=3.30.1',
+  'themes.css?v=3.30.1',
+  'ui.js?v=3.30.1',
+  'data.js?v=3.30.1',
+  'cloud.js?v=3.30.1',
+  'charts.js?v=3.30.1',
+  'analytics.js?v=3.30.1',
+  'recovery.js?v=3.30.1',
+  'deploy.js?v=3.30.1',
+  'chaos.js?v=3.30.1',
   'icon-192.png',
   'icon-512.png',
   'icon-maskable-512.png',
@@ -47,7 +47,7 @@ const RUNTIME_HOSTS = new Set([
 
 const NEVER_CACHE_PATHS = new Set([
   '/wifi', '/firebase', '/credentials', '/power-saving', '/health',
-  '/telemetry', '/telemetry-data', '/update', '/update-url',
+  '/update', '/update-url',
   '/status.json', '/readings.json',
 ]);
 
@@ -84,7 +84,7 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(req.url);
 
-  if (url.hostname.endsWith('firebaseio.com')) return;
+  if (url.hostname.endsWith('firebaseio.com') || url.hostname.endsWith('firebasedatabase.app')) return;
   if (NEVER_CACHE_PATHS.has(url.pathname)) return;
   if (url.pathname.includes('/firmware/')) return;
   if (url.pathname.endsWith('/app-version.json')) return;
@@ -94,7 +94,7 @@ self.addEventListener('fetch', (event) => {
     // always finishes caching even when responding immediately from cache.
     event.respondWith(
       caches.open(SHELL_CACHE).then(async (cache) => {
-        const cached = await cache.match(req, { ignoreSearch: true });
+        const cached = await cache.match(req);
         const refresh = fetch(req, { cache: 'no-cache' })
           .then((res) => {
             if (res && res.ok) {

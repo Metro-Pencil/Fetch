@@ -22,7 +22,6 @@
     ['power-saving', 'Power Saving', 'Switch between Normal, Low, Medium, and High power modes'],
     ['update', 'OTA Update', 'Flash compiled .bin from URL or manual upload'],
     ['health', 'Device Health', 'Firebase, RTC, DHT22, and active power mode status'],
-    ['telemetry', 'Battery & WiFi Telemetry', 'Start voltage, uptime, crash log & WiFi connect tracker'],
     ['espnow', 'ESP-NOW Hub', 'Pair C3 Super Mini, Blue LED, Pin Test & ESP-NOW OTA'],
   ];
 
@@ -41,11 +40,13 @@
   let lastC3Status = null;
   let lastC3GithubVer = null;
   let c3OtaPollTimer = null;
+  let c3OtaTriggeredAt = 0;
 
   async function fetchC3GithubVersion(){
     const repo = (lastC3Status && lastC3Status.ghRepo) || 'metro-pencil/Fetch';
+    const branch = (lastC3Status && lastC3Status.ghBranch) || 'main';
     try {
-      const r = await fetch('https://raw.githubusercontent.com/' + repo + '/main/firmware/c3_version.json?_=' + Date.now(), { cache: 'no-store' });
+      const r = await fetch('https://raw.githubusercontent.com/' + repo + '/' + branch + '/firmware/c3_version.json?_=' + Date.now(), { cache: 'no-store' });
       if (r.ok) lastC3GithubVer = await r.json();
     } catch(e){}
   }
@@ -69,7 +70,7 @@
       headPill.className = 'status-pill warn';
       summary.innerHTML = 'No <code>/c3Status.json</code> published yet — once your C3 connects to Wi-Fi (v2.0.0+), its live URL, version, and upload progress appear here automatically.';
       if (verPill) verPill.textContent = ghBld ? ('GitHub Latest: v' + ghVer + ' #' + ghBld) : 'Waiting for C3…';
-      links.innerHTML = '<a class="link-tile" href="http://c3mini.local/" target="_blank" rel="noopener"><div class="link-tile-name">c3mini.local (mDNS)</div><div class="link-tile-desc">Try local mDNS shortcut on the same Wi-Fi</div></a>';
+      links.innerHTML = '<div class="ota-meta" style="padding:8px 2px;">Waiting for C3 Wi-Fi IP — direct local links appear here once online.</div>';
       return;
     }
 
@@ -111,9 +112,10 @@
     if (otaText){
       otaText.textContent = c3.otaMsg || (activeOta ? ('OTA ' + st + ' (' + pct + '%)…') : 'Idle — C3 checks GitHub automatically over Wi-Fi every 10 min.');
     }
-    if (activeOta && !c3OtaPollTimer){
+    const inGrace = (Date.now() - c3OtaTriggeredAt) < 30000;
+    if ((activeOta || inGrace) && !c3OtaPollTimer){
       c3OtaPollTimer = setInterval(fetchC3Status, 3000);
-    } else if (!activeOta && c3OtaPollTimer){
+    } else if (!activeOta && !inGrace && c3OtaPollTimer){
       clearInterval(c3OtaPollTimer);
       c3OtaPollTimer = null;
     }
@@ -125,12 +127,7 @@
         '<div class="link-tile-desc">' + escapeHtml(p[2]) + '</div>' +
         '</a>';
     });
-    tiles.push(
-      '<a class="link-tile" href="http://c3mini.local/" target="_blank" rel="noopener">' +
-      '<div class="link-tile-name">c3mini.local (mDNS)</div>' +
-      '<div class="link-tile-desc">Local hostname shortcut (works when mDNS is supported)</div>' +
-      '</a>'
-    );
+
     links.innerHTML = tiles.join('');
   }
 
@@ -165,6 +162,7 @@
     const payload = { id: 'c3_direct_' + Date.now(), action: 'c3OtaUrl', url, targetBuild, version, source: 'dashboard_c3_direct', ts: Date.now() };
     const otaBar = document.getElementById('c3-ota-bar');
     const otaText = document.getElementById('c3-ota-text');
+    c3OtaTriggeredAt = Date.now();
     if (otaBar) otaBar.style.width = '10%';
     if (otaText) otaText.textContent = 'Command sent to /c3Cmd.json — waiting for C3 to pull from GitHub (up to 15s)…';
     try {
@@ -480,7 +478,7 @@
       if (host){
         fetch('https://' + host + '/cmdQueue/' + encodeURIComponent(removed.id) + '.json' + getFbAuthParam(), {
           method: 'DELETE', cache: 'no-store'
-        }).catch(() => {});
+        }).then(r => { if (!r.ok) showToast('Cloud cancel HTTP ' + r.status); }).catch(() => {});
       }
     }
     removed.stage = 'cancelled';
@@ -679,7 +677,18 @@
   }
 
   function exportCmdHistory(){
-    const payload = { exportedAt: new Date().toISOString(), active: activeCmdJob, queue: cmdQueue, history: cmdHistory };
+    const scrubJob = (j) => {
+      if (!j || typeof j !== 'object') return j;
+      const copy = Object.assign({}, j);
+      if (copy.payload) copy.payload = sanitizePayloadForStorage(copy.payload);
+      return copy;
+    };
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      active: scrubJob(activeCmdJob),
+      queue: (cmdQueue || []).map(scrubJob),
+      history: (cmdHistory || []).map(scrubJob)
+    };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -712,6 +721,7 @@
     setChaosAuto:       { steps: ['Sent', 'ESP Got Order', 'Saving Chaos Mode', 'Synced'],          mode: 'ack',             defaultMs: 2500,  timeoutSec: 30 },
     recomputeAnalytics: { steps: ['Sent', 'ESP Got Order', 'Computing 7 Metrics', 'Analytics Ready'], mode: 'ack_or_work',     defaultMs: 3200,  timeoutSec: 40 },
     otaUrl:             { steps: ['Sent', 'Cloud Sync & DL', 'Flashing OTA', 'New Build Up'],         mode: 'ota_build',       defaultMs: 28000, timeoutSec: 140 },
+    c3OtaUrl:           { steps: ['Sent', 'Hub Downloading', 'ESP-NOW Flash', 'C3 Updated'],           mode: 'ack_or_work',     defaultMs: 35000, timeoutSec: 160 },
     reboot:             { steps: ['Sent', 'ESP Got Order', 'Rebooting', 'Back Online'],               mode: 'reboot',          defaultMs: 9000,  timeoutSec: 45 },
     formatFs:           { steps: ['Sent', 'ESP Got Order', 'Formatting FS', 'Rebooted Clean'],        mode: 'reboot',          defaultMs: 10000, timeoutSec: 50 },
     setFirebaseConfig:  { steps: ['Sent', 'ESP Got Order', 'Saving Config', 'Switched Host'],         mode: 'accept_received', defaultMs: 4000,  timeoutSec: 25 },
@@ -817,7 +827,7 @@
     const act = job.payload.action;
     const spec = getProcessSpec(act);
     const curBuild = Number(status.fwBuild || (status.storage && status.storage.fwBuild) || 0);
-    const curUp = Number(status.uptimeSec || (status.health && status.health.uptimeSec) || 0);
+    const curUp = Number(status.uptimeSec || (status.telemetry && status.telemetry.bootUptimeSec) || (status.health && status.health.uptimeSec) || 0);
 
     if (spec.mode === 'ota_build'){
       const startBld = Number(job.startFwBuild || 0);
@@ -840,6 +850,9 @@
       return null;
     }
     if (spec.mode === 'state'){
+      const stSeenMs = Number(status.lastSeen || 0) * 1000;
+      const freshAfterStart = (stSeenMs > 0 && job.startedAt && stSeenMs >= job.startedAt) || job.stage === 'received';
+      if (!freshAfterStart) return null;
       if (act === 'setPowerMode' && String(status.powerMode || '').toLowerCase() === String(job.payload.mode || '').toLowerCase()){
         return 'Power mode confirmed active: ' + status.powerMode;
       }
@@ -1295,11 +1308,13 @@
 
   let lastCloudPanelSig = '';
   function renderCloudPanelsIfChanged(status){
+    const tClean = (status && status.telemetry) ? Object.assign({}, status.telemetry, { bootUptimeSec: undefined, secondsAgo: undefined }) : null;
+    const hClean = (status && status.health) ? Object.assign({}, status.health, { uptimeSec: undefined }) : null;
     const sig = JSON.stringify({
-      health: status && status.health,
+      health: hClean,
       wifi: status && status.wifi,
       ota: status && status.ota,
-      telemetry: status && status.telemetry,
+      telemetry: tClean,
       storage: status && status.storage,
       powerMode: status && status.powerMode,
       ssid: status && status.ssid,
@@ -1676,18 +1691,20 @@
     if (!clearAuth && !authInput && !confirm('No auth secret entered — sync host "' + targetHost + '" without changing ESP32 auth token?')) return;
     if (clearAuth && !confirm('Clear the Firebase auth secret on the ESP32?')) return;
 
-    // Also store the secret locally in this PWA so the dashboard stays authenticated!
-    if (!clearAuth && authInput){
-      const appAuthEl = document.getElementById('fb-auth-secret');
-      if (appAuthEl){ appAuthEl.value = authInput; }
-      try { localStorage.setItem(FB_AUTH_LS, authInput); } catch(e) {}
-    }
-
     const payload = { action: 'setFirebaseConfig', host: targetHost };
     if (clearAuth) payload.clearAuth = '1';
     else if (authInput) payload.auth = authInput;
 
-    sendCloudCommand(payload, clearAuth ? 'Clearing ESP32 Firebase auth…' : 'Syncing Firebase config to ESP32…', 'esp-settings');
+    // Send command using CURRENT local auth first so Firebase accepts /cmd.json before switching local token
+    Promise.resolve(sendCloudCommand(payload, clearAuth ? 'Clearing ESP32 Firebase auth…' : 'Syncing Firebase config to ESP32…', 'esp-settings'))
+      .then((ok) => {
+        if (ok === false) return;
+        if (!clearAuth && authInput){
+          const appAuthEl = document.getElementById('fb-auth-secret');
+          if (appAuthEl){ appAuthEl.value = authInput; }
+          try { localStorage.setItem(FB_AUTH_LS, authInput); } catch(e) {}
+        }
+      });
     const authBox = document.getElementById('cw-fb-auth');
     if (authBox) authBox.value = '';
   }

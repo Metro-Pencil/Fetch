@@ -233,7 +233,7 @@ static PowerSample samplePowerRails() {
   s.battV   = readAdcPinVolts(BATT_ADC_PIN, BATT_DIVIDER_RATIO);
   s.wallV   = readAdcPinVolts(WALL_ADC_PIN, WALL_DIVIDER_RATIO);
   s.wallOn  = (s.wallV >= WALL_PRESENT_V);
-  s.valid   = (s.battV >= 0.50f && s.battV <= 5.50f);
+  s.valid   = (s.battV >= 2.00f && s.battV <= 5.50f);
   s.battPct = s.valid ? battVoltsToPct(s.battV) : 0.0f;
   return s;
 }
@@ -318,6 +318,7 @@ static volatile uint8_t  espNowAckType = 0;
 static volatile uint32_t espNowAckSeq = 0;
 static char              espNowReplyText[OTA_CHUNK_MAX + 1] = {0};
 
+static portMUX_TYPE      espNowMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool     espNowHelloPending = false;
 static uint8_t           espNowHelloMac[6] = {0};
 static char              espNowHelloFw[64] = {0};
@@ -505,11 +506,11 @@ static void serviceEspNowHub() {
   if (espNowHelloPending) {
     uint8_t mac[6];
     char fw[64];
-    noInterrupts();
+    portENTER_CRITICAL(&espNowMux);
     memcpy(mac, espNowHelloMac, 6);
     memcpy(fw, espNowHelloFw, sizeof(fw));
     espNowHelloPending = false;
-    interrupts();
+    portEXIT_CRITICAL(&espNowMux);
 
     espNowSetPeerMac(mac, true);
     espNowUpdatePeerFwInfo(String(fw));
@@ -520,10 +521,10 @@ static void serviceEspNowHub() {
   }
   if (espNowAsyncMsgPending) {
     char buf[OTA_CHUNK_MAX + 1];
-    noInterrupts();
+    portENTER_CRITICAL(&espNowMux);
     memcpy(buf, espNowAsyncMsg, sizeof(buf));
     espNowAsyncMsgPending = false;
-    interrupts();
+    portEXIT_CRITICAL(&espNowMux);
     espNowLastMsg = String(buf);
     espNowLastSeenMs = millis();
   }
@@ -638,7 +639,7 @@ function syncHwUi(txt){
 async function sendHwCmd(cmd){
   const out = document.getElementById('hwOut');
   out.textContent = 'Sending ' + cmd + '...';
-  const r = await fetch('/espnow-msg?t=' + encodeURIComponent(cmd));
+  const r = await fetch('/espnow-msg?t=' + encodeURIComponent(cmd), { method: 'POST' });
   const txt = await r.text();
   out.textContent = txt;
   syncHwUi(txt);
@@ -648,7 +649,7 @@ function toggleLed(){ sendHwCmd(c3LedOn ? 'LED:OFF' : 'LED:ON'); }
 function setPins(high){ sendHwCmd(high ? 'PINS:HIGH' : 'PINS:LOW'); }
 async function sendMsg(){
   const t = document.getElementById('msgIn').value;
-  const r = await fetch('/espnow-msg?t=' + encodeURIComponent(t));
+  const r = await fetch('/espnow-msg?t=' + encodeURIComponent(t), { method: 'POST' });
   const txt = await r.text();
   document.getElementById('msgOut').textContent = txt;
   syncHwUi(txt);
@@ -1833,7 +1834,7 @@ void markFsMountedOnce() {
 // on a different pin, or wired active-LOW, this is the only line to change.
 const int LED_PIN = 2;
 
-const int NORMAL_CPU_MHZ       = 240;
+const int NORMAL_CPU_MHZ       = 160;
 const int POWER_SAVING_CPU_MHZ = 80;
 
 volatile PowerMode powerMode = POWER_NORMAL;
@@ -2168,8 +2169,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.27.1"
-#define FW_BUILD   37
+#define FW_VERSION "3.30.1"
+#define FW_BUILD   40
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -2299,7 +2300,7 @@ void loadAndInitTelemetryOnBoot() {
   telemLastTickMs = millis();
   telemDiscStartMs = millis();
   telemWasWifiConn = false;
-  if (battTrackEnabled || wifiTrackEnabled || isCrash) {
+  if (battTrackEnabled || wifiTrackEnabled || isCrash || consecBrownouts > 0 || rstReason == ESP_RST_BROWNOUT) {
     saveTelemetryToNvsLocked();
   }
   if (telemMutex != NULL) xSemaphoreGive(telemMutex);
@@ -2540,12 +2541,13 @@ void loadDailyAnalyticsFromDisk() {
 static void saveDailyAnalyticsToDisk() {
   if (!fsReady) return;
   if (fsMutex != NULL && xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) != pdTRUE) return;
-  File f = LittleFS.open(DAILY_STATS_FILE, "w");
+  File f = LittleFS.open("/daily_stats.tmp", "w");
   if (f) {
     for (int i = 0; i < dailyRingCount; i++) {
       f.printf("%u,%.2f,%.2f,%.2f,%u\n", dailyRing[i].dayNum, dailyRing[i].tSum, dailyRing[i].hSum, dailyRing[i].ahSum, dailyRing[i].count);
     }
     f.close();
+    LittleFS.rename("/daily_stats.tmp", DAILY_STATS_FILE);
   }
   if (fsMutex != NULL) xSemaphoreGive(fsMutex);
 }
@@ -2554,20 +2556,23 @@ void recordDailyAnalyticsSample(unsigned long epoch, float temp, float hum) {
   if (epoch < MIN_VALID_EPOCH) return;
   uint32_t dNum = (uint32_t)(epoch / 86400UL);
   float ah = calcAbsoluteHumidity(temp, hum);
-  if (dailyRingCount > 0 && dailyRing[dailyRingCount - 1].dayNum == dNum) {
-    DailyStat& cur = dailyRing[dailyRingCount - 1];
+  int foundIdx = -1;
+  for (int i = dailyRingCount - 1; i >= 0; i--) {
+    if (dailyRing[i].dayNum == dNum) { foundIdx = i; break; }
+  }
+  if (foundIdx >= 0) {
+    DailyStat& cur = dailyRing[foundIdx];
     cur.tSum += temp;
     cur.hSum += hum;
     cur.ahSum += ah;
     cur.count++;
+    if (cur.count % 10 == 1) saveDailyAnalyticsToDisk();
   } else {
     if (dailyRingCount >= MAX_DAILY_STATS) {
       for (int i = 1; i < MAX_DAILY_STATS; i++) dailyRing[i - 1] = dailyRing[i];
       dailyRingCount = MAX_DAILY_STATS - 1;
     }
     dailyRing[dailyRingCount++] = { dNum, temp, hum, ah, 1 };
-  }
-  if (dailyRing[dailyRingCount - 1].count % 10 == 1) {
     saveDailyAnalyticsToDisk();
   }
 }
@@ -2897,7 +2902,7 @@ void loadHourly48hFromDisk() {
 static void saveHourly48hToDisk() {
   if (!fsReady) return;
   if (fsMutex != NULL && xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) != pdTRUE) return;
-  File f = LittleFS.open(HOURLY_48H_FILE, "w");
+  File f = LittleFS.open("/hourly_48h.tmp", "w");
   if (f) {
     for (int i = 0; i < hourlyRingCount; i++) {
       f.printf("%u,%.2f,%.1f,%.1f,%.2f,%.2f,%u,%u\n",
@@ -2905,6 +2910,7 @@ static void saveHourly48hToDisk() {
                hourlyRing[i].hSum, hourlyRing[i].ahSum, hourlyRing[i].okN, hourlyRing[i].count);
     }
     f.close();
+    LittleFS.rename("/hourly_48h.tmp", HOURLY_48H_FILE);
   }
   if (fsMutex != NULL) xSemaphoreGive(fsMutex);
 }
@@ -2914,9 +2920,12 @@ void recordHourly48hSample(unsigned long epoch, float temp, float hum) {
   uint32_t hNum = (uint32_t)(epoch / 3600UL);
   float ah = calcAbsoluteHumidity(temp, hum);
   uint32_t ok = (temp >= 20.0f && temp <= 26.0f && hum >= 30.0f && hum <= 60.0f) ? 1 : 0;
-  bool rolled = false;
-  if (hourlyRingCount > 0 && hourlyRing[hourlyRingCount - 1].hourNum == hNum) {
-    HourlyStat& cur = hourlyRing[hourlyRingCount - 1];
+  int foundIdx = -1;
+  for (int i = hourlyRingCount - 1; i >= 0; i--) {
+    if (hourlyRing[i].hourNum == hNum) { foundIdx = i; break; }
+  }
+  if (foundIdx >= 0) {
+    HourlyStat& cur = hourlyRing[foundIdx];
     cur.tSum += temp;
     if (temp < cur.tMin) cur.tMin = temp;
     if (temp > cur.tMax) cur.tMax = temp;
@@ -2924,15 +2933,13 @@ void recordHourly48hSample(unsigned long epoch, float temp, float hum) {
     cur.ahSum += ah;
     cur.okN += ok;
     cur.count++;
+    if (cur.count % 10 == 1) saveHourly48hToDisk();
   } else {
-    rolled = true;
     if (hourlyRingCount >= MAX_HOURLY_48H) {
       for (int i = 1; i < MAX_HOURLY_48H; i++) hourlyRing[i - 1] = hourlyRing[i];
       hourlyRingCount = MAX_HOURLY_48H - 1;
     }
     hourlyRing[hourlyRingCount++] = { hNum, temp, temp, temp, hum, ah, ok, 1 };
-  }
-  if (rolled || (hourlyRing[hourlyRingCount - 1].count % 10 == 1)) {
     saveHourly48hToDisk();
   }
 }
@@ -3238,10 +3245,14 @@ bool syncLossLedgerToFirebase() {
   time_t nowSec = time(nullptr);
   unsigned long fallbackEp = ((unsigned long)nowSec >= MIN_VALID_EPOCH) ? (unsigned long)nowSec : 0;
 
+  const char* LOSS_SENDING_FILE = "/loss_ledger.sending";
   String remainingLines = "";
   if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-    if (LittleFS.exists(LOSS_LEDGER_FILE)) {
-      File rf = LittleFS.open(LOSS_LEDGER_FILE, "r");
+    if (!LittleFS.exists(LOSS_SENDING_FILE) && LittleFS.exists(LOSS_LEDGER_FILE)) {
+      LittleFS.rename(LOSS_LEDGER_FILE, LOSS_SENDING_FILE);
+    }
+    if (LittleFS.exists(LOSS_SENDING_FILE)) {
+      File rf = LittleFS.open(LOSS_SENDING_FILE, "r");
       if (rf) {
         while (rf.available()) {
           if (n >= 40) {
@@ -3279,7 +3290,7 @@ bool syncLossLedgerToFirebase() {
                   ",\"endEpoch\":" + String(eEp) + ",\"durationSec\":" + String(dur) +
                   ",\"espRecording\":" + String(recFlag ? "true" : "false") +
                   ",\"pointsAffected\":" + String(ptsN) + ",\"bootId\":\"" + bid +
-                  "\",\"bootSeq\":" + String(bseq) + ",\"cause\":\"" + cause +
+                  "\",\"bootSeq\":" + String(bseq) + ",\"cause\":\"" + jsonEscape(cause) +
                   "\",\"source\":\"esp32\"}";
           n++;
         }
@@ -3313,12 +3324,12 @@ bool syncLossLedgerToFirebase() {
   if (code == 200) {
     if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
       if (remainingLines.length() > 0) {
-        File wf = LittleFS.open(LOSS_LEDGER_FILE, "w");
+        File wf = LittleFS.open(LOSS_SENDING_FILE, "w");
         if (wf) { wf.print(remainingLines); wf.close(); }
         lossLedgerDirty = true;
       } else {
-        LittleFS.remove(LOSS_LEDGER_FILE);
-        lossLedgerDirty = false;
+        LittleFS.remove(LOSS_SENDING_FILE);
+        lossLedgerDirty = LittleFS.exists(LOSS_LEDGER_FILE);
       }
       if (fsMutex != NULL) xSemaphoreGive(fsMutex);
     }
@@ -3345,9 +3356,9 @@ void logHwEvent(const char* device, const char* state, const String& cause, unsi
   }
   if (!fsReady) return;
   if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-    // Keep ring capped at MAX_HW_EVENTS lines
-    String lines[MAX_HW_EVENTS];
-    int count = 0;
+    // Keep ring capped at MAX_HW_EVENTS lines (heap-allocated to protect FreeRTOS stack)
+    std::vector<String> lines;
+    lines.reserve(32);
     if (LittleFS.exists(HW_EVENTS_FILE)) {
       File rf = LittleFS.open(HW_EVENTS_FILE, "r");
       if (rf) {
@@ -3355,33 +3366,26 @@ void logHwEvent(const char* device, const char* state, const String& cause, unsi
           String l = rf.readStringUntil('\n');
           l.trim();
           if (l.length() < 5) continue;
-          if (count < MAX_HW_EVENTS) {
-            lines[count++] = l;
-          } else {
-            for (int i = 1; i < MAX_HW_EVENTS; i++) lines[i - 1] = lines[i];
-            lines[MAX_HW_EVENTS - 1] = l;
-          }
+          if ((int)lines.size() >= MAX_HW_EVENTS) lines.erase(lines.begin());
+          lines.push_back(l);
         }
         rf.close();
       }
     }
     bool dedupBrownout = false;
-    if (count > 0 && cause.indexOf("Brownout") >= 0 && lines[count - 1].indexOf("Brownout") >= 0) {
-      lines[count - 1] = line;
+    if (!lines.empty() && cause.indexOf("Brownout") >= 0 && lines.back().indexOf("Brownout") >= 0) {
+      lines.back() = line;
       dedupBrownout = true;
     }
     if (!dedupBrownout) {
-      if (count < MAX_HW_EVENTS) {
-        lines[count++] = line;
-      } else {
-        for (int i = 1; i < MAX_HW_EVENTS; i++) lines[i - 1] = lines[i];
-        lines[MAX_HW_EVENTS - 1] = line;
-      }
+      if ((int)lines.size() >= MAX_HW_EVENTS) lines.erase(lines.begin());
+      lines.push_back(line);
     }
-    File wf = LittleFS.open(HW_EVENTS_FILE, "w");
+    File wf = LittleFS.open("/hw_events.tmp", "w");
     if (wf) {
-      for (int i = 0; i < count; i++) wf.println(lines[i]);
+      for (const String& s : lines) wf.println(s);
       wf.close();
+      LittleFS.rename("/hw_events.tmp", HW_EVENTS_FILE);
     }
     hwEventsDirty = true;
     if (fsMutex != NULL) xSemaphoreGive(fsMutex);
@@ -3407,9 +3411,13 @@ bool syncHwEventsToFirebase() {
   time_t nowSec = time(nullptr);
   unsigned long fallbackEp = ((unsigned long)nowSec >= MIN_VALID_EPOCH) ? (unsigned long)nowSec : 0;
 
+  const char* HW_SENDING_FILE = "/hw_events.sending";
   if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-    if (LittleFS.exists(HW_EVENTS_FILE)) {
-      File rf = LittleFS.open(HW_EVENTS_FILE, "r");
+    if (!LittleFS.exists(HW_SENDING_FILE) && LittleFS.exists(HW_EVENTS_FILE)) {
+      LittleFS.rename(HW_EVENTS_FILE, HW_SENDING_FILE);
+    }
+    if (LittleFS.exists(HW_SENDING_FILE)) {
+      File rf = LittleFS.open(HW_SENDING_FILE, "r");
       if (rf) {
         while (rf.available() && n < 100) {
           String l = rf.readStringUntil('\n');
@@ -3439,7 +3447,7 @@ bool syncHwEventsToFirebase() {
           json += "\"" + evKey + "\":{\"bootId\":\"" + bid + "\",\"epoch\":" + String(ep) +
                   ",\"uptimeSec\":" + String(up) + ",\"device\":\"" + dev +
                   "\",\"state\":\"" + state + "\",\"downtimeSec\":" + downS +
-                  ",\"cause\":\"" + cause + "\"}";
+                  ",\"cause\":\"" + jsonEscape(cause) + "\"}";
           n++;
         }
         rf.close();
@@ -3470,10 +3478,10 @@ bool syncHwEventsToFirebase() {
   }
   if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
   if (code == 200) {
-    // Clear local LittleFS spool now that these events are permanently stored in Firebase
+    // Clear only the rotated .sending spool; preserve any new events logged during upload
     if (fsMutex == NULL || xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-      LittleFS.remove(HW_EVENTS_FILE);
-      hwEventsDirty = false;
+      LittleFS.remove(HW_SENDING_FILE);
+      hwEventsDirty = LittleFS.exists(HW_EVENTS_FILE);
       if (fsMutex != NULL) xSemaphoreGive(fsMutex);
     }
     Serial.println("[HwEvent] Permanently appended " + String(n) + " events to Firebase /hwEvents.json");
@@ -3501,6 +3509,7 @@ void recordUnindexedSample(unsigned long relSec, float temp, float hum) {
 }
 
 bool uploadUnindexedSessionsToFirebase(unsigned long nowEpoch) {
+  if (!isIndexedQueueEmpty()) return false;
   if (!unindexedDirty || !fsReady || WiFi.status() != WL_CONNECTED || nowEpoch < MIN_VALID_EPOCH) return false;
   ScopedCpuBoost cpuBoost;
   String fbHost, fbAuth;
@@ -3631,7 +3640,6 @@ bool uploadUnindexedSessionsToFirebase(unsigned long nowEpoch) {
             if (n > 0) wf.write(buf, n);
           }
           rf.close(); wf.close();
-          LittleFS.remove(UNINDEXED_FILE);
           LittleFS.rename("/unindexed.tmp", UNINDEXED_FILE);
         } else {
           if (rf) rf.close();
@@ -3810,13 +3818,13 @@ bool runEspChaosTest(unsigned long nowEpoch, bool isAuto) {
 
   uint32_t predStartEp[3], predEndEp[3];
   long errSecArr[3];
-  float currEp = (float)gBeforeEp;
+  double currEp = (double)gBeforeEp;
   long sumAbsErr = 0;
   for (int k = 0; k < 3; k++) {
-    float bootEp = currEp + (float)stepDeltas[k] * secPerStep;
-    predStartEp[k] = (uint32_t)(bootEp + firstRelOff[k] + 0.5f);
-    predEndEp[k]   = (uint32_t)(bootEp + lastRelArr[k] + 0.5f);
-    currEp = bootEp + (float)lastRelArr[k];
+    double bootEp = currEp + (double)stepDeltas[k] * (double)secPerStep;
+    predStartEp[k] = (uint32_t)(bootEp + (double)firstRelOff[k] + 0.5);
+    predEndEp[k]   = (uint32_t)(bootEp + (double)lastRelArr[k] + 0.5);
+    currEp = bootEp + (double)lastRelArr[k];
     long diff = (long)predStartEp[k] - (long)snap[cStartIdx[k]].ep;
     errSecArr[k] = (diff < 0) ? -diff : diff;
     sumAbsErr += errSecArr[k];
@@ -3942,6 +3950,7 @@ bool publishStatusToFirebase() {
             "\",\"fsOk\":" + (fsReady ? "true" : "false") +
             ",\"internetOk\":true" +
             ",\"lastSeen\":" + String(lastSeen) +
+            ",\"uptimeSec\":" + String(millis() / 1000UL) +
             ",\"powerMode\":\"" + String(powerModeName(powerMode)) +
             "\",\"chaosAuto\":" + (chaosAutoEnabled ? "true" : "false") +
             ",\"chaosSamples\":" + String(chaosRingCount) +
@@ -4171,6 +4180,10 @@ static bool performC3OtaFromUrl(const String& url, String& errOut) {
     errOut = "No C3 Super Mini paired yet";
     return false;
   }
+  if (espNowOtaActive) {
+    errOut = "C3 OTA already in progress";
+    return false;
+  }
   if (!url.startsWith("https://")) {
     errOut = "URL must start with https://";
     return false;
@@ -4179,6 +4192,7 @@ static bool performC3OtaFromUrl(const String& url, String& errOut) {
     errOut = "Hub WiFi not connected";
     return false;
   }
+  ScopedCpuBoost cpuBoost;
 
   // Acquire TLS mutex & close SSE stream so HTTPS download has plenty of heap
   if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(15000)) != pdTRUE) {
@@ -4190,7 +4204,7 @@ static bool performC3OtaFromUrl(const String& url, String& errOut) {
   bool ok = false;
   {
     WiFiClientSecure client;
-    client.setInsecure();
+    configureSecureClient(client);
     HTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     http.setTimeout(15000);
@@ -4339,7 +4353,7 @@ void executeFirebaseCommand(const String& body, const String& fbHost, const Stri
     }
   }
 
-  if (delCode != 200 && (action == "reboot" || action == "otaUrl")) {
+  if (delCode != 200 && (action == "reboot" || action == "otaUrl" || action == "formatFs" || action == "c3OtaUrl")) {
     if (fastKeepAliveActive) {
       fastClient.stop();
       if (tlsMutex != NULL) xSemaphoreGive(tlsMutex);
@@ -4870,6 +4884,7 @@ void pollAndHandleFirebaseCommand() {
   if (fbAuth.length() > 0) url += "?auth=" + fbAuth;
 
   if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(8000)) != pdTRUE) return;
+  fbSseClose();
   String body = "";
   int code = -1;
   {
@@ -5036,6 +5051,7 @@ void queueReading(unsigned long epoch, const String& jsonPayload) {
     Serial.println("No filesystem available -- reading dropped");
     return;
   }
+  if (fsMutex != NULL && xSemaphoreTake(fsMutex, pdMS_TO_TICKS(1500)) != pdTRUE) return;
 
   File check = LittleFS.open(QUEUE_FILE, "r");
   size_t currentSize = check ? check.size() : 0;
@@ -5043,18 +5059,21 @@ void queueReading(unsigned long epoch, const String& jsonPayload) {
 
   if (currentSize > MAX_QUEUE_BYTES) {
     Serial.println("Offline backlog is full -- dropping reading");
+    if (fsMutex != NULL) xSemaphoreGive(fsMutex);
     return;
   }
 
   File f = LittleFS.open(QUEUE_FILE, "a");
   if (!f) {
     Serial.println("Could not open backlog file for writing");
+    if (fsMutex != NULL) xSemaphoreGive(fsMutex);
     return;
   }
   f.print(epoch);
   f.print('\t');
   f.println(jsonPayload);
   f.close();
+  if (fsMutex != NULL) xSemaphoreGive(fsMutex);
   Serial.println("No connection -- reading saved to flash for later upload");
 }
 
@@ -5092,7 +5111,7 @@ void drainQueue(int maxCount) {
     int code = putReading(epoch, payload);
     if (code == 200) {
       uploaded++;
-    } else if (code >= 400 && code < 500) {
+    } else if (code == 400) {
       Serial.println("Dropping unrecoverable queued reading (HTTP " + String(code) + ")");
       droppedAny = true;
     } else {
@@ -5481,8 +5500,8 @@ static bool bbReadRegs7(uint8_t out[7], const char** failStepOut = nullptr) {
   // Sanity: if all 7 bytes are 0x00, SDA was stuck LOW or chip is uninitialized/not driving
   bool allZero = true;
   for (int i = 0; i < 7; i++) { if (out[i] != 0) { allZero = false; break; } }
-  if (allZero && failStepOut) *failStepOut = "all-0x00";
-  else if (failStepOut) *failStepOut = "OK";
+  if (allZero) { if (failStepOut) *failStepOut = "all-0x00"; return false; }
+  if (failStepOut) *failStepOut = "OK";
   return true;
 }
 static bool bbWriteRegs7(const uint8_t in[7]) {
@@ -5782,6 +5801,7 @@ void syncTimeSources() {
 
   // If RTC is currently valid, only re-check every 6 hours. If it is still
   // unset/invalid, retry every cycle (30s) until calibration actually succeeds.
+  ntpSyncedThisBoot = true;
   bool firstCheckThisBoot = (lastRtcCalibrationMillis == 0);
   unsigned long interval = rtcTimeValid ? RTC_RECALIBRATE_INTERVAL_MS : 30000UL;
   if (!firstCheckThisBoot && millis() - lastRtcCalibrationMillis < interval) return;
@@ -5980,6 +6000,7 @@ bool performOtaFromUrl(const String& url, String& errOut, bool streamToHttp) {
 
   // Pre-OTA safety: sync all queued offline readings & climate rollups to Firebase,
   // then clean temporary LittleFS queue files before allocating OTA TLS buffers.
+  otaInProgress = true;
   otaStreamLog("[OTA] Syncing local LittleFS readings & rollups to cloud...", streamToHttp);
   for (int pass = 0; pass < 5 && fsReady && LittleFS.exists(QUEUE_FILE); pass++) {
     drainQueue(50);
@@ -6009,6 +6030,7 @@ bool performOtaFromUrl(const String& url, String& errOut, bool streamToHttp) {
 
   otaStreamLog("[OTA] Waiting for TLS lock...", streamToHttp);
   if (tlsMutex != NULL && xSemaphoreTake(tlsMutex, pdMS_TO_TICKS(15000)) != pdTRUE) {
+    otaInProgress = false;
     errOut = "Device busy with another HTTPS request -- try again.";
     otaStreamLog("[OTA] FAILED: " + errOut, streamToHttp);
     return false;
@@ -6500,22 +6522,25 @@ bool parseWifiLine(const String& line, WifiEntry& out) {
 // that then fails to parse on next boot.
 bool saveWifiNetworksToDisk() {
   if (!fsReady) return false;
+  if (fsMutex != NULL && xSemaphoreTake(fsMutex, pdMS_TO_TICKS(2000)) != pdTRUE) return false;
 
+  bool ok = false;
   File tmp = LittleFS.open(WIFI_CONFIG_TMP_FILE, "w");
   if (!tmp) {
     Serial.println("Could not open scratch file for saving WiFi networks");
-    return false;
+  } else {
+    for (size_t i = 0; i < wifiNetworks.size(); i++) {
+      tmp.println(wifiEntryToLine(wifiNetworks[i]));
+    }
+    tmp.close();
+    if (!LittleFS.rename(WIFI_CONFIG_TMP_FILE, WIFI_CONFIG_FILE)) {
+      Serial.println("Could not save WiFi network list");
+    } else {
+      ok = true;
+    }
   }
-  for (size_t i = 0; i < wifiNetworks.size(); i++) {
-    tmp.println(wifiEntryToLine(wifiNetworks[i]));
-  }
-  tmp.close();
-
-  if (!LittleFS.rename(WIFI_CONFIG_TMP_FILE, WIFI_CONFIG_FILE)) {
-    Serial.println("Could not save WiFi network list");
-    return false;
-  }
-  return true;
+  if (fsMutex != NULL) xSemaphoreGive(fsMutex);
+  return ok;
 }
 
 // Populates wifiNetworks from LittleFS. On a genuinely fresh device (or
@@ -6774,13 +6799,15 @@ void applyPowerMode(PowerMode newMode, bool publishStatus) {
 
   // Normal / Low / Medium: WiFi stays on with mode-appropriate modem sleep & TX power.
   highPowerPendingSleep = false;
-  setCpuFrequencyMhz(newMode == POWER_NORMAL ? NORMAL_CPU_MHZ : POWER_SAVING_CPU_MHZ);
+  bool brownoutCapped = (consecBrownouts >= 1 || brownoutSurvivalMode);
+  setCpuFrequencyMhz((newMode == POWER_NORMAL && !brownoutCapped) ? NORMAL_CPU_MHZ : POWER_SAVING_CPU_MHZ);
   highPowerWifiAwake = true;
 
   if (xSemaphoreTake(wifiMutex, pdMS_TO_TICKS(1500)) == pdTRUE) {
     if (prevMode == POWER_HIGH) {
       WiFi.mode(WIFI_STA);
       lastConnectedSSID = "";
+      if (!espNowHubReady) initEspNowHub();
     }
     applyWifiRadioProfileLocked(newMode);
     xSemaphoreGive(wifiMutex);
@@ -6800,7 +6827,7 @@ String buildPowerSavingContentHtml() {
   struct ModeInfo { PowerMode m; const char* val; const char* title; const char* desc; };
   const ModeInfo modes[4] = {
     { POWER_NORMAL, "normal", "Normal (Off)",
-      "240 MHz CPU, WiFi modem sleep OFF, full TX power (19.5 dBm), 60 s reads, status LED on. Fastest web UI." },
+      "160 MHz CPU, WiFi modem sleep OFF, 15 dBm TX power, 60 s reads, status LED on. Fastest web UI." },
     { POWER_LOW, "low", "Low Power Saving",
       "80 MHz CPU, WiFi min modem sleep, 15 dBm TX power, Bluetooth off, 2 min reads, LED off. Website stays fast and always reachable." },
     { POWER_MEDIUM, "medium", "Medium Power Saving",
@@ -6988,6 +7015,7 @@ void wifiMaintenanceTask(void* param) {
       highPowerWifiAwake = false;
       highPowerSleepStartMs = now;
       if (xSemaphoreTake(wifiMutex, pdMS_TO_TICKS(1500)) == pdTRUE) {
+        if (espNowHubReady) { esp_now_deinit(); espNowHubReady = false; }
         WiFi.mode(WIFI_OFF);
         lastConnectedSSID = "";
         lastPublishedIp = "";
@@ -7045,6 +7073,7 @@ void wifiMaintenanceTask(void* param) {
         } else if (now - brownoutPhaseStartMs >= probeWindowMs) {
           fbSseClose();
           if (xSemaphoreTake(wifiMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+            if (espNowHubReady) { esp_now_deinit(); espNowHubReady = false; }
             WiFi.mode(WIFI_OFF);
             lastConnectedSSID = "";
             xSemaphoreGive(wifiMutex);
@@ -7068,6 +7097,7 @@ void wifiMaintenanceTask(void* param) {
           applyWifiRadioProfileLocked(POWER_HIGH);
           lastConnectedSSID = "";
           xSemaphoreGive(wifiMutex);
+          if (!espNowHubReady) initEspNowHub();
           highPowerWifiAwake = true;
           highPowerWakeStartMs = now;
           lastCheckLocal = 0; // trigger immediate connect attempt
@@ -7076,6 +7106,7 @@ void wifiMaintenanceTask(void* param) {
       } else if (now - highPowerWakeStartMs >= HIGH_POWER_WAKE_WINDOW_MS) {
         fbSseClose();
         if (xSemaphoreTake(wifiMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+          if (espNowHubReady) { esp_now_deinit(); espNowHubReady = false; }
           WiFi.mode(WIFI_OFF);
           lastConnectedSSID = "";
           xSemaphoreGive(wifiMutex);
@@ -7327,6 +7358,10 @@ void handleButton() {
 void setup() {
   Serial.begin(115200);
   delay(1000);
+  pinMode(DHT_PWR_PIN, OUTPUT);
+  digitalWrite(DHT_PWR_PIN, HIGH);
+  pinMode(DHTPIN, INPUT);
+  delay(150);
   dht.begin();
 
   btStop(); // Bluetooth is unused -- disable immediately to save power.
@@ -7400,7 +7435,10 @@ void setup() {
   loadDailyAnalyticsFromDisk();
   loadHourly48hFromDisk();
   initBootIdAndLastEpoch();
-  logHwEvent("boot", "up", "ESP32 boot (" + telemLastReset + ")"); // pulls in any networks saved via /wifi, else seeds from secrets.h
+  logHwEvent("boot", "up", "ESP32 boot (" + telemLastReset + ")");
+  if (!rtcPresent || !rtcTimeValid) {
+    logHwEvent("rtc", "down", rtcPresent ? "RTC clock unset at boot" : "No RTC detected at boot");
+  }
   loadPreferredWifi();
   loadOtaBinUrl();
   loadPowerMode();            // pulls in Normal / Low / Medium / High power mode
@@ -7610,6 +7648,8 @@ void setup() {
     server.sendHeader("Connection", "close");
     server.send(200, "text/plain", "Reformatting and restarting...");
     delay(500);
+    if (fsMutex != NULL) xSemaphoreTake(fsMutex, pdMS_TO_TICKS(3000));
+    LittleFS.end();
     LittleFS.format();
     ESP.restart();
   });
@@ -7878,7 +7918,7 @@ void setup() {
     }
   });
 
-  server.on("/espnow-msg", HTTP_GET, []() {
+  server.on("/espnow-msg", HTTP_POST, []() {
     if (!requireAdminAuth()) return;
     if (!espNowHasPeer) {
       server.send(400, "text/plain", "No C3 paired yet.");
@@ -7900,9 +7940,10 @@ void setup() {
       server.send(espNowOtaFailed ? 500 : 200, "text/plain", espNowOtaStatusMsg);
     },
     []() {
-      if (!requireAdminAuth()) return;
       HTTPUpload& up = server.upload();
       if (up.status == UPLOAD_FILE_START) {
+        if (!requireAdminAuth()) { espNowOtaFailed = true; espNowOtaStatusMsg = "Auth required"; return; }
+        if (espNowOtaActive) { espNowOtaFailed = true; espNowOtaStatusMsg = "C3 OTA already in progress"; return; }
         espNowOtaTotalBytes = (uint32_t)server.arg("size").toInt();
         espNowOtaActive = true;
         espNowOtaFailed = false;
@@ -7912,6 +7953,7 @@ void setup() {
         espNowOtaStatusMsg = "Starting C3 OTA...";
         if (!espNowHasPeer) {
           espNowOtaFailed = true;
+          espNowOtaActive = false;
           espNowOtaStatusMsg = "No C3 paired yet.";
           return;
         }
@@ -7919,6 +7961,7 @@ void setup() {
                       (unsigned long)espNowOtaTotalBytes, espNowFormatMac(espNowPeerMac).c_str());
         if (espNowOtaTotalBytes == 0 || !espNowSendAndWait(PKT_OTA_BEGIN, espNowOtaTotalBytes, nullptr, 0, PKT_ACK, 8, 1200)) {
           espNowOtaFailed = true;
+          espNowOtaActive = false;
           espNowOtaStatusMsg = "C3 rejected OTA_BEGIN (check C3 partition scheme & power).";
         }
       } else if (up.status == UPLOAD_FILE_WRITE && !espNowOtaFailed) {

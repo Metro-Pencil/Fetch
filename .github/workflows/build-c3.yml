@@ -75,7 +75,16 @@ jobs:
           path: build_c3/*.bin
 
       - name: Publish firmware/c3_latest.bin & firmware/c3_version.json
+        id: publish_c3
         run: |
+          # Parse version metadata from the EXACT compiled commit BEFORE syncing remote branch
+          FW_VER=$(tr -d '\r' < c3_node/c3_node.ino | grep -m1 '#define C3_FW_VERSION' | sed -E 's/.*"([^"]+)".*/\1/')
+          FW_BLD=$(tr -d '\r' < c3_node/c3_node.ino | grep -m1 '#define C3_FW_BUILD' | awk '{print $3}')
+          FW_VER="${FW_VER:-unknown}"
+          FW_BLD="${FW_BLD:-0}"
+          echo "fw_ver=${FW_VER}" >> "$GITHUB_OUTPUT"
+          echo "fw_bld=${FW_BLD}" >> "$GITHUB_OUTPUT"
+
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
@@ -83,17 +92,23 @@ jobs:
           git checkout "${GITHUB_REF_NAME}"
           git reset --hard "origin/${GITHUB_REF_NAME}"
 
+          OLD_SHA=$(sha256sum firmware/c3_latest.bin 2>/dev/null | awk '{print $1}' || true)
           mkdir -p firmware
           cp build_c3/c3_node.ino.bin firmware/c3_latest.bin
 
           BIN_SIZE=$(stat -c%s firmware/c3_latest.bin)
+          if [ "$BIN_SIZE" -gt 1310720 ]; then
+            echo "::warning::c3_latest.bin (${BIN_SIZE} bytes) exceeds 1,310,720-byte (1.25 MB) default OTA slot!"
+          fi
           BIN_SHA256=$(sha256sum firmware/c3_latest.bin | awk '{print $1}')
           BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           SHORT_SHA="${GITHUB_SHA::7}"
-          FW_VER=$(grep -m1 '#define C3_FW_VERSION' c3_node/c3_node.ino | sed -E 's/.*"([^"]+)".*/\1/')
-          FW_BLD=$(grep -m1 '#define C3_FW_BUILD' c3_node/c3_node.ino | awk '{print $3}')
-          FW_VER="${FW_VER:-unknown}"
-          FW_BLD="${FW_BLD:-0}"
+
+          if [ "$OLD_SHA" = "$BIN_SHA256" ] && [ -f firmware/c3_version.json ]; then
+            echo "C3 binary SHA256 unchanged (${BIN_SHA256}); skipping commit & auto-OTA."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           cat <<EOF > firmware/c3_version.json
           {
@@ -110,13 +125,18 @@ jobs:
           git add firmware/c3_latest.bin firmware/c3_version.json
           if git diff --cached --quiet; then
             echo "No C3 firmware changes to commit."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             git commit -m "C3 OTA firmware build ${SHORT_SHA}"
-            git push origin "HEAD:${GITHUB_REF_NAME}" || (git pull --rebase -X theirs origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}")
+            for attempt in 1 2 3; do
+              if git push origin "HEAD:${GITHUB_REF_NAME}"; then break; fi
+              git pull --rebase -X theirs origin "${GITHUB_REF_NAME}"
+            done
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Queue Auto-OTA for ESP32-C3 via Hub (/cmdQueue)
-        if: success()
+      - name: Queue Direct Wi-Fi Auto-OTA for ESP32-C3 (/c3Cmd.json)
+        if: success() && steps.publish_c3.outputs.changed == 'true'
         env:
           SECRETS_H: ${{ secrets.SECRETS_H }}
           FIREBASE_HOST_SECRET: ${{ secrets.FIREBASE_HOST }}
@@ -143,10 +163,8 @@ jobs:
           fi
 
           SHORT_SHA="${GITHUB_SHA::7}"
-          FW_VER=$(grep -m1 '#define C3_FW_VERSION' c3_node/c3_node.ino | sed -E 's/.*"([^"]+)".*/\1/')
-          FW_BLD=$(grep -m1 '#define C3_FW_BUILD' c3_node/c3_node.ino | awk '{print $3}')
-          FW_VER="${FW_VER:-unknown}"
-          FW_BLD="${FW_BLD:-0}"
+          FW_VER="${{ steps.publish_c3.outputs.fw_ver }}"
+          FW_BLD="${{ steps.publish_c3.outputs.fw_bld }}"
           CMD_ID="auto_c3_ota_${FW_BLD}_${SHORT_SHA}"
           RAW_URL="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/firmware/c3_latest.bin"
           NOW_MS=$(( $(date +%s) * 1000 ))
@@ -154,24 +172,15 @@ jobs:
           PAYLOAD=$(printf '{"id":"%s","action":"c3OtaUrl","url":"%s","targetBuild":%s,"version":"%s","source":"github_actions","ts":%s}' \
             "$CMD_ID" "$RAW_URL" "$FW_BLD" "$FW_VER" "$NOW_MS")
 
-          TARGET_URL="https://${FB_HOST}/cmdQueue/${CMD_ID}.json"
-          if [ -n "$FB_AUTH" ]; then
-            TARGET_URL="${TARGET_URL}?auth=${FB_AUTH}"
-          fi
-
-          # 1) Direct C3 Wi-Fi command path (/c3Cmd.json) so C3 pulls directly from GitHub without Hub
           C3_DIRECT_URL="https://${FB_HOST}/c3Cmd.json"
           if [ -n "$FB_AUTH" ]; then
             C3_DIRECT_URL="${C3_DIRECT_URL}?auth=${FB_AUTH}"
           fi
-          curl -sS -o /dev/null -X PUT -H "Content-Type: application/json" -d "$PAYLOAD" "$C3_DIRECT_URL" || true
-
-          # 2) Legacy Hub relay path (/cmdQueue) for older 1.2.0 nodes
           HTTP_CODE=$(curl -sS -o /tmp/c3_ota_fb_resp.txt -w "%{http_code}" -X PUT \
             -H "Content-Type: application/json" \
-            -d "$PAYLOAD" "$TARGET_URL" || echo "000")
+            -d "$PAYLOAD" "$C3_DIRECT_URL" || echo "000")
           if [ "$HTTP_CODE" = "200" ]; then
-            echo "Queued C3 auto-OTA (${CMD_ID}) to Firebase /cmdQueue -> Hub will stream to C3 over ESP-NOW."
+            echo "Queued direct C3 Wi-Fi auto-OTA (${CMD_ID}) to Firebase /c3Cmd.json."
           else
             echo "::warning::C3 auto-OTA queue returned HTTP ${HTTP_CODE}: $(cat /tmp/c3_ota_fb_resp.txt 2>/dev/null)"
           fi

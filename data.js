@@ -345,6 +345,8 @@
       chartTemp.update('none');
       chartHum.update('none');
     }
+    if (typeof chartBattPct !== 'undefined' && chartBattPct) chartBattPct.update('none');
+    if (typeof chartBattVolt !== 'undefined' && chartBattVolt) chartBattVolt.update('none');
   }
 
   function scanAnomalies(rawValid){
@@ -489,6 +491,7 @@
                 epochMs: pt.epochMs,
                 temp: pt.temp,
                 hum: pt.hum,
+                bv: pt.bv, bp: pt.bp, wv: pt.wv, chg: pt.chg,
                 prevTemp: before.temp,
                 nextTemp: after.temp,
                 prevHum: before.hum,
@@ -671,12 +674,17 @@
     if (!item || !host) return;
     try {
       const url = 'https://' + host + '/readings/' + encodeURIComponent(rawKey) + '.json' + getFbAuthParam();
-      const body = JSON.stringify({ temp: item.temp, hum: item.hum, t: Math.round((item.epochMs || 0) / 1000) });
+      const recObj = { temp: item.temp, hum: item.hum, t: Math.round((item.epochMs || 0) / 1000) };
+      if (item.bv !== undefined) recObj.bv = item.bv;
+      if (item.bp !== undefined) recObj.bp = item.bp;
+      if (item.wv !== undefined) recObj.wv = item.wv;
+      if (item.chg !== undefined) recObj.chg = item.chg;
+      const body = JSON.stringify(recObj);
       const res = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       anomalyKept[rawKey] = true; invalidateValidSorted();
       item.status = 'kept';
-      entriesByKey.set(Number(rawKey), { key: Number(rawKey), rawKey: rawKey, temp: item.temp, hum: item.hum, epochMs: item.epochMs });
+      entriesByKey.set(Number(rawKey), { key: Number(rawKey), rawKey: rawKey, temp: item.temp, hum: item.hum, epochMs: item.epochMs, bv: item.bv, bp: item.bp, wv: item.wv, chg: item.chg });
       invalidateSorted();
       persistAnomalyState();
       renderAnomalyUI();
@@ -829,9 +837,11 @@
   function parseEntries(data){
     if (!data) return [];
     return Object.entries(data)
+      .filter(([, v]) => v && typeof v === 'object')
       .map(([key, v]) => {
         const k = Number(key);
         const e = { key: k, rawKey: key, temp: Number(v.temp), hum: Number(v.hum) };
+        if (v.recoveredFrom) e.recoveredFrom = String(v.recoveredFrom);
         if (v.bv !== undefined && v.bv !== null && !isNaN(Number(v.bv))) e.bv = Number(v.bv);
         if (v.bp !== undefined && v.bp !== null && !isNaN(Number(v.bp))) e.bp = Number(v.bp);
         if (v.wv !== undefined && v.wv !== null && !isNaN(Number(v.wv))) e.wv = Number(v.wv);
