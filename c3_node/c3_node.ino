@@ -21,6 +21,7 @@
  */
 
 #include <WiFi.h>
+#include <Wire.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <WebServer.h>
@@ -53,9 +54,9 @@
   };
 #endif
 
-#define C3_FW_VERSION "2.3.0"
-#define C3_FW_BUILD   9
-#define FW_NAME       C3_FW_VERSION "#9"
+#define C3_FW_VERSION "2.4.0"
+#define C3_FW_BUILD   10
+#define FW_NAME       C3_FW_VERSION "#10"
 #define LED_PIN       8         // ESP32-C3 Super Mini onboard blue LED (active LOW)
 #define ESPNOW_MAGIC  0xE5
 #define OTA_CHUNK_MAX 224
@@ -199,6 +200,253 @@ static String ipToStr(const IPAddress& ip) {
   return ip.toString();
 }
 
+
+// ---------------- 0.96" I2C SSD1306 OLED (128x64, zero external libs) ----------------
+static uint8_t oledSdaPin       = 6;
+static uint8_t oledSclPin       = 7;
+static uint8_t oledAddr         = 0x3C;
+static bool    oledPresent      = false;
+static bool    oledPowerOn      = true;
+static bool    oledInvert       = false;
+static uint8_t oledContrast     = 200;
+static String  oledText         = "ESP32-C3 Ready!";
+static uint8_t oledTextSize     = 2;     // 1..6 (8px..48px tall)
+static bool    oledScrollMode   = true;  // true = scroll Right -> Left, false = static centered
+static uint8_t oledSpeedPreset  = 2;     // 1=Slow, 2=Normal, 3=Fast, 4=Turbo
+static int     oledScrollX      = 128;
+static unsigned long lastOledFrameMs = 0;
+static uint8_t oledBuf[1024];            // 128 * 64 / 8 framebuffer
+
+// Standard 5x7 ASCII font (0x20..0x7E)
+static const uint8_t OLED_FONT5X7[95][5] = {
+  {0x00,0x00,0x00,0x00,0x00}, // ' '
+  {0x00,0x00,0x5F,0x00,0x00}, // !
+  {0x00,0x07,0x00,0x07,0x00}, // "
+  {0x14,0x7F,0x14,0x7F,0x14}, // #
+  {0x24,0x2A,0x7F,0x2A,0x12}, // $
+  {0x23,0x13,0x08,0x64,0x62}, // %
+  {0x36,0x49,0x55,0x22,0x50}, // &
+  {0x00,0x05,0x03,0x00,0x00}, // '
+  {0x00,0x1C,0x22,0x41,0x00}, // (
+  {0x00,0x41,0x22,0x1C,0x00}, // )
+  {0x14,0x08,0x3E,0x08,0x14}, // *
+  {0x08,0x08,0x3E,0x08,0x08}, // +
+  {0x00,0x50,0x30,0x00,0x00}, // ,
+  {0x08,0x08,0x08,0x08,0x08}, // -
+  {0x00,0x60,0x60,0x00,0x00}, // .
+  {0x20,0x10,0x08,0x04,0x02}, // /
+  {0x3E,0x51,0x49,0x45,0x3E}, // 0
+  {0x00,0x42,0x7F,0x40,0x00}, // 1
+  {0x42,0x61,0x51,0x49,0x46}, // 2
+  {0x21,0x41,0x45,0x4B,0x31}, // 3
+  {0x18,0x14,0x12,0x7F,0x10}, // 4
+  {0x27,0x45,0x45,0x45,0x39}, // 5
+  {0x3C,0x4A,0x49,0x49,0x30}, // 6
+  {0x01,0x71,0x09,0x05,0x03}, // 7
+  {0x36,0x49,0x49,0x49,0x36}, // 8
+  {0x06,0x49,0x49,0x29,0x1E}, // 9
+  {0x00,0x36,0x36,0x00,0x00}, // :
+  {0x00,0x56,0x36,0x00,0x00}, // ;
+  {0x08,0x14,0x22,0x41,0x00}, // <
+  {0x14,0x14,0x14,0x14,0x14}, // =
+  {0x00,0x41,0x22,0x14,0x08}, // >
+  {0x02,0x01,0x51,0x09,0x06}, // ?
+  {0x32,0x49,0x79,0x41,0x3E}, // @
+  {0x7E,0x11,0x11,0x11,0x7E}, // A
+  {0x7F,0x49,0x49,0x49,0x36}, // B
+  {0x3E,0x41,0x41,0x41,0x22}, // C
+  {0x7F,0x41,0x41,0x22,0x1C}, // D
+  {0x7F,0x49,0x49,0x49,0x41}, // E
+  {0x7F,0x09,0x09,0x09,0x01}, // F
+  {0x3E,0x41,0x49,0x49,0x7A}, // G
+  {0x7F,0x08,0x08,0x08,0x7F}, // H
+  {0x00,0x41,0x7F,0x41,0x00}, // I
+  {0x20,0x40,0x41,0x3F,0x01}, // J
+  {0x7F,0x08,0x14,0x22,0x41}, // K
+  {0x7F,0x40,0x40,0x40,0x40}, // L
+  {0x7F,0x02,0x0C,0x02,0x7F}, // M
+  {0x7F,0x04,0x08,0x10,0x7F}, // N
+  {0x3E,0x41,0x41,0x41,0x3E}, // O
+  {0x7F,0x09,0x09,0x09,0x06}, // P
+  {0x3E,0x41,0x51,0x21,0x5E}, // Q
+  {0x7F,0x09,0x19,0x29,0x46}, // R
+  {0x46,0x49,0x49,0x49,0x31}, // S
+  {0x01,0x01,0x7F,0x01,0x01}, // T
+  {0x3F,0x40,0x40,0x40,0x3F}, // U
+  {0x1F,0x20,0x40,0x20,0x1F}, // V
+  {0x3F,0x40,0x38,0x40,0x3F}, // W
+  {0x63,0x14,0x08,0x14,0x63}, // X
+  {0x07,0x08,0x70,0x08,0x07}, // Y
+  {0x61,0x51,0x49,0x45,0x43}, // Z
+  {0x00,0x7F,0x41,0x41,0x00}, // [
+  {0x02,0x04,0x08,0x10,0x20}, // backslash
+  {0x00,0x41,0x41,0x7F,0x00}, // ]
+  {0x04,0x02,0x01,0x02,0x04}, // ^
+  {0x40,0x40,0x40,0x40,0x40}, // _
+  {0x00,0x01,0x02,0x04,0x00}, // `
+  {0x20,0x54,0x54,0x54,0x78}, // a
+  {0x7F,0x48,0x44,0x44,0x38}, // b
+  {0x38,0x44,0x44,0x44,0x20}, // c
+  {0x38,0x44,0x44,0x48,0x7F}, // d
+  {0x38,0x54,0x54,0x54,0x18}, // e
+  {0x08,0x7E,0x09,0x01,0x02}, // f
+  {0x0C,0x52,0x52,0x52,0x3E}, // g
+  {0x7F,0x08,0x04,0x04,0x78}, // h
+  {0x00,0x44,0x7D,0x40,0x00}, // i
+  {0x20,0x40,0x44,0x3D,0x00}, // j
+  {0x7F,0x10,0x28,0x44,0x00}, // k
+  {0x00,0x41,0x7F,0x40,0x00}, // l
+  {0x7C,0x04,0x18,0x04,0x78}, // m
+  {0x7C,0x08,0x04,0x04,0x78}, // n
+  {0x38,0x44,0x44,0x44,0x38}, // o
+  {0x7C,0x14,0x14,0x14,0x08}, // p
+  {0x08,0x14,0x14,0x18,0x7C}, // q
+  {0x7C,0x08,0x04,0x04,0x08}, // r
+  {0x48,0x54,0x54,0x54,0x20}, // s
+  {0x04,0x3F,0x44,0x40,0x20}, // t
+  {0x3C,0x40,0x40,0x20,0x7C}, // u
+  {0x1C,0x20,0x40,0x20,0x1C}, // v
+  {0x3C,0x40,0x30,0x40,0x3C}, // w
+  {0x44,0x28,0x10,0x28,0x44}, // x
+  {0x0C,0x50,0x50,0x50,0x3C}, // y
+  {0x44,0x64,0x54,0x4C,0x44}, // z
+  {0x00,0x08,0x36,0x41,0x00}, // {
+  {0x00,0x00,0x7F,0x00,0x00}, // |
+  {0x00,0x41,0x36,0x08,0x00}, // }
+  {0x10,0x08,0x08,0x10,0x08}  // ~
+};
+
+static void oledSendCmd(uint8_t cmd) {
+  Wire.beginTransmission(oledAddr);
+  Wire.write(0x00);
+  Wire.write(cmd);
+  Wire.endTransmission();
+}
+
+static void oledFlush() {
+  if (!oledPresent) return;
+  oledSendCmd(0x21); oledSendCmd(0); oledSendCmd(127); // Column 0..127
+  oledSendCmd(0x22); oledSendCmd(0); oledSendCmd(7);   // Page 0..7
+  for (int i = 0; i < 1024; i += 16) {
+    Wire.beginTransmission(oledAddr);
+    Wire.write(0x40);
+    Wire.write(&oledBuf[i], 16);
+    Wire.endTransmission();
+  }
+}
+
+static void oledSetPixel(int x, int y) {
+  if (x < 0 || x >= 128 || y < 0 || y >= 64) return;
+  oledBuf[x + (y >> 3) * 128] |= (uint8_t)(1u << (y & 7));
+}
+
+static void oledDrawCharScaled(int x0, int y0, char c, uint8_t scale) {
+  if (c < 0x20 || c > 0x7E) c = '?';
+  const uint8_t* glyph = OLED_FONT5X7[c - 0x20];
+  int charW = 5 * (int)scale;
+  if (x0 + charW < 0 || x0 >= 128) return;
+  for (int col = 0; col < 5; col++) {
+    uint8_t bits = glyph[col];
+    for (int row = 0; row < 7; row++) {
+      if (bits & (1u << row)) {
+        for (int sx = 0; sx < (int)scale; sx++) {
+          for (int sy = 0; sy < (int)scale; sy++) {
+            oledSetPixel(x0 + col * (int)scale + sx, y0 + row * (int)scale + sy);
+          }
+        }
+      }
+    }
+  }
+}
+
+static void oledRenderFrame() {
+  if (!oledPresent) return;
+  memset(oledBuf, 0, sizeof(oledBuf));
+  if (oledPowerOn && oledText.length() > 0) {
+    uint8_t sc = oledTextSize;
+    if (sc < 1) sc = 1;
+    if (sc > 6) sc = 6;
+    int charAdvance = 6 * (int)sc;
+    int totalW = (int)oledText.length() * charAdvance;
+    int y0 = (64 - 7 * (int)sc) / 2;
+    if (y0 < 0) y0 = 0;
+    int startX = oledScrollMode ? oledScrollX : ((128 - totalW) / 2);
+    for (size_t i = 0; i < oledText.length(); i++) {
+      oledDrawCharScaled(startX + (int)i * charAdvance, y0, oledText[i], sc);
+    }
+  }
+  oledFlush();
+}
+
+static void oledApplyDisplayFlags() {
+  if (!oledPresent) return;
+  oledSendCmd(oledPowerOn ? 0xAF : 0xAE);
+  oledSendCmd(oledInvert ? 0xA7 : 0xA6);
+  oledSendCmd(0x81);
+  oledSendCmd(oledContrast);
+}
+
+static bool initOledDisplay() {
+  Wire.end();
+  Wire.begin(oledSdaPin, oledSclPin);
+  Wire.setClock(400000);
+  oledPresent = false;
+  uint8_t candidates[2] = { 0x3C, 0x3D };
+  for (int i = 0; i < 2; i++) {
+    Wire.beginTransmission(candidates[i]);
+    if (Wire.endTransmission() == 0) {
+      oledAddr = candidates[i];
+      oledPresent = true;
+      break;
+    }
+  }
+  if (!oledPresent) {
+    Serial.printf("[OLED] No SSD1306 detected on SDA=GPIO%u SCL=GPIO%u\n", oledSdaPin, oledSclPin);
+    return false;
+  }
+  static const uint8_t initSeq[] = {
+    0xAE,       // Display OFF
+    0xD5, 0x80, // Clock divide
+    0xA8, 0x3F, // Multiplex 64
+    0xD3, 0x00, // Display offset 0
+    0x40,       // Start line 0
+    0x8D, 0x14, // Charge pump ON
+    0x20, 0x00, // Horizontal addressing mode
+    0xA1,       // Segment remap
+    0xC8,       // COM scan dec
+    0xDA, 0x12, // COM pins
+    0x81, 0xCF, // Contrast
+    0xD9, 0xF1, // Pre-charge
+    0xDB, 0x40, // VCOMH deselect
+    0xA4,       // Resume RAM display
+    0xA6,       // Normal display
+    0x2E,       // Deactivate hardware scroll
+    0xAF        // Display ON
+  };
+  for (size_t i = 0; i < sizeof(initSeq); i++) oledSendCmd(initSeq[i]);
+  oledApplyDisplayFlags();
+  oledScrollX = 128;
+  oledRenderFrame();
+  Serial.printf("[OLED] SSD1306 128x64 ready at 0x%02X (SDA=GPIO%u, SCL=GPIO%u)\n", oledAddr, oledSdaPin, oledSclPin);
+  return true;
+}
+
+static void serviceOled(unsigned long now) {
+  if (!oledPresent || !oledPowerOn || !oledScrollMode || oledText.length() == 0) return;
+  unsigned long frameMs = 45;
+  int stepPx = 2;
+  if (oledSpeedPreset == 1)      { frameMs = 70; stepPx = 1; }
+  else if (oledSpeedPreset == 2) { frameMs = 40; stepPx = 2; }
+  else if (oledSpeedPreset == 3) { frameMs = 26; stepPx = 3; }
+  else if (oledSpeedPreset >= 4) { frameMs = 18; stepPx = 4; }
+  if (now - lastOledFrameMs < frameMs) return;
+  lastOledFrameMs = now;
+  int totalW = (int)oledText.length() * 6 * (int)oledTextSize;
+  oledScrollX -= stepPx;
+  if (oledScrollX < -totalW) oledScrollX = 128;
+  oledRenderFrame();
+}
+
 static void applyBlueLed(bool on) {
   ledUserOn = on;
   pinMode(LED_PIN, OUTPUT);
@@ -209,7 +457,7 @@ static void applyAllPinsTest(bool high) {
   pinTestHigh = high;
   for (size_t i = 0; i < ALL_TEST_PIN_COUNT; i++) {
     uint8_t p = ALL_TEST_PINS[i];
-    if (p == 9 || p == 20 || p == 21) {
+    if (p == 9 || p == 20 || p == 21 || (oledPresent && (p == oledSdaPin || p == oledSclPin))) {
       // GPIO 9 is BOOT button to GND; GPIO 20/21 are UART0 RX/TX — use safe INPUT_PULLUP instead of hard OUTPUT HIGH
       pinMode(p, high ? INPUT_PULLUP : INPUT);
       continue;
@@ -247,6 +495,15 @@ static void loadSettings() {
   preferredSsid      = prefs.getString("prefSsid", "");
   currentGhRepo      = prefs.getString("ghRepo", "metro-pencil/Fetch");
   currentGhBranch    = prefs.getString("ghBranch", "main");
+  oledText           = prefs.getString("oledTxt", "ESP32-C3 Ready!");
+  oledTextSize       = (uint8_t)constrain((int)prefs.getUChar("oledSz", 2), 1, 6);
+  oledScrollMode     = prefs.getBool("oledScr", true);
+  oledSpeedPreset    = (uint8_t)constrain((int)prefs.getUChar("oledSpd", 2), 1, 4);
+  oledPowerOn        = prefs.getBool("oledPwr", true);
+  oledInvert         = prefs.getBool("oledInv", false);
+  oledContrast       = prefs.getUChar("oledCtr", 200);
+  oledSdaPin         = prefs.getUChar("oledSda", 6);
+  oledSclPin         = prefs.getUChar("oledScl", 7);
   prefs.end();
   currentFirebaseHost = cleanHost(currentFirebaseHost);
   applyPowerPreset(currentPowerPreset);
@@ -261,6 +518,15 @@ static void saveSettings() {
   prefs.putString("prefSsid", preferredSsid);
   prefs.putString("ghRepo", currentGhRepo);
   prefs.putString("ghBranch", currentGhBranch);
+  prefs.putString("oledTxt", oledText);
+  prefs.putUChar("oledSz", oledTextSize);
+  prefs.putBool("oledScr", oledScrollMode);
+  prefs.putUChar("oledSpd", oledSpeedPreset);
+  prefs.putBool("oledPwr", oledPowerOn);
+  prefs.putBool("oledInv", oledInvert);
+  prefs.putUChar("oledCtr", oledContrast);
+  prefs.putUChar("oledSda", oledSdaPin);
+  prefs.putUChar("oledScl", oledSclPin);
   prefs.end();
 }
 
@@ -875,6 +1141,7 @@ static String pageShell(const String& title, const String& bodyHtml) {
              "<a href='/'>Home</a>"
              "<a href='/wifi'>WiFi Settings</a>"
              "<a href='/update'>Upload .bin (OTA)</a>"
+             "<a href='/oled'>OLED Display</a>"
              "<a href='/firebase'>Firebase &amp; Presets</a>"
              "</nav>" + bodyHtml + "</body></html>";
   return h;
@@ -1153,6 +1420,118 @@ static void handleFirebaseSave() {
   server.send(303);
 }
 
+
+static void handleOledPage() {
+  if (!ensureAuth()) return;
+  String stBadge = oledPresent
+    ? ("Connected (0x" + String(oledAddr, HEX) + " · SDA=GPIO" + String(oledSdaPin) + ", SCL=GPIO" + String(oledSclPin) + ")")
+    : ("Not detected (SDA=GPIO" + String(oledSdaPin) + ", SCL=GPIO" + String(oledSclPin) + ")");
+  String b = "<h2>0.96&quot; SSD1306 OLED Display</h2>";
+  b += "<div class='card'>"
+       "<div class='row'><span>OLED Status</span><b>" + htmlEsc(stBadge) + "</b></div>"
+       "<div class='row'><span>Current Text Size</span><b id='szLbl'>" + String(oledTextSize) + "x (" + String(oledTextSize * 8) + "px)</b></div>"
+       "<div class='row'><span>Mode</span><b>" + String(oledScrollMode ? "Scroll Right &rarr; Left" : "Static Centered") + "</b></div>"
+       "</div>";
+
+  b += "<div class='card'><b>Display Text &amp; Marquee Controls</b>"
+       "<form id='oledForm' method='POST' action='/api/oled'>"
+       "<label>Words to show on OLED</label>"
+       "<input type='text' id='oledTxt' name='text' maxlength='160' value='" + htmlEsc(oledText) + "' placeholder='Type any words to scroll right-to-left...'>"
+       "<label>Text Size: <b id='szVal'>" + String(oledTextSize) + "x (" + String(oledTextSize * 8) + "px)</b></label>"
+       "<input type='range' id='oledSz' name='size' min='1' max='6' value='" + String(oledTextSize) + "' style='width:100%;margin:6px 0 12px;' oninput=\"var v=this.value;document.getElementById('szVal').textContent=v+'x ('+(v*8)+'px)';document.getElementById('szLbl').textContent=v+'x ('+(v*8)+'px)';\">"
+       "<label>Display Mode</label>"
+       "<select id='oledMode' name='mode'>"
+       "<option value='scroll'" + String(oledScrollMode ? " selected" : "") + ">Scroll Right &rarr; Left (Marquee)</option>"
+       "<option value='static'" + String(!oledScrollMode ? " selected" : "") + ">Static Centered</option>"
+       "</select>"
+       "<label>Scroll Speed</label>"
+       "<select id='oledSpd' name='speed'>"
+       "<option value='1'" + String(oledSpeedPreset == 1 ? " selected" : "") + ">Slow</option>"
+       "<option value='2'" + String(oledSpeedPreset == 2 ? " selected" : "") + ">Normal</option>"
+       "<option value='3'" + String(oledSpeedPreset == 3 ? " selected" : "") + ">Fast</option>"
+       "<option value='4'" + String(oledSpeedPreset == 4 ? " selected" : "") + ">Turbo</option>"
+       "</select>"
+       "<label>Brightness: <b id='brVal'>" + String(oledContrast) + "</b></label>"
+       "<input type='range' id='oledBr' name='brightness' min='10' max='255' value='" + String(oledContrast) + "' style='width:100%;margin:6px 0 12px;' oninput=\"document.getElementById('brVal').textContent=this.value;\">"
+       "<label style='display:flex;gap:14px;margin:8px 0 12px;font-size:14px;'>"
+       "<span><input type='checkbox' id='oledPwr' name='power' value='1'" + String(oledPowerOn ? " checked" : "") + "> Display ON</span>"
+       "<span><input type='checkbox' id='oledInv' name='invert' value='1'" + String(oledInvert ? " checked" : "") + "> Invert Colors</span>"
+       "</label>"
+       "<div style='display:flex;gap:8px;flex-wrap:wrap;'>"
+       "<button type='submit' class='ok'>Show on OLED</button>"
+       "<button type='button' class='sec' onclick=\"clearOled()\">Clear Screen</button>"
+       "</div>"
+       "</form><pre id='oledOut'>Ready.</pre></div>";
+
+  b += "<div class='card'><b>I2C Wiring (4-Pin SSD1306)</b>"
+       "<form method='POST' action='/oled/pins'>"
+       "<small>Wire VCC&rarr;3.3V, GND&rarr;GND, SDA&rarr;GPIO" + String(oledSdaPin) + ", SCL&rarr;GPIO" + String(oledSclPin) + ". Change pins below if you wired differently:</small>"
+       "<div style='display:flex;gap:8px;margin-top:6px;'>"
+       "<input type='text' name='sda' value='" + String(oledSdaPin) + "' placeholder='SDA GPIO (default 6)'>"
+       "<input type='text' name='scl' value='" + String(oledSclPin) + "' placeholder='SCL GPIO (default 7)'>"
+       "</div>"
+       "<input type='submit' class='sec' value='Save Pins &amp; Rescan I2C'>"
+       "</form></div>";
+
+  b += "<script>"
+       "async function sendOled(params){"
+       "  const out=document.getElementById('oledOut');"
+       "  out.textContent='Updating OLED...';"
+       "  const r=await fetch('/api/oled',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:params});"
+       "  out.textContent=await r.text();"
+       "}"
+       "document.getElementById('oledForm').onsubmit=function(e){"
+       "  e.preventDefault();"
+       "  const p=new URLSearchParams();"
+       "  p.set('text',document.getElementById('oledTxt').value);"
+       "  p.set('size',document.getElementById('oledSz').value);"
+       "  p.set('mode',document.getElementById('oledMode').value);"
+       "  p.set('speed',document.getElementById('oledSpd').value);"
+       "  p.set('brightness',document.getElementById('oledBr').value);"
+       "  p.set('power',document.getElementById('oledPwr').checked?'1':'0');"
+       "  p.set('invert',document.getElementById('oledInv').checked?'1':'0');"
+       "  sendOled(p.toString());"
+       "};"
+       "function clearOled(){document.getElementById('oledTxt').value='';document.getElementById('oledForm').dispatchEvent(new Event('submit'));}"
+       "</script>";
+
+  server.send(200, "text/html; charset=utf-8", pageShell("C3 OLED Display", b));
+}
+
+static void handleOledApi() {
+  if (!ensureAuth()) return;
+  if (server.hasArg("text"))       oledText = server.arg("text").substring(0, 160);
+  if (server.hasArg("size"))       oledTextSize = (uint8_t)constrain(server.arg("size").toInt(), 1, 6);
+  if (server.hasArg("mode"))       oledScrollMode = (server.arg("mode") != "static");
+  if (server.hasArg("speed"))      oledSpeedPreset = (uint8_t)constrain(server.arg("speed").toInt(), 1, 4);
+  if (server.hasArg("brightness")) oledContrast = (uint8_t)constrain(server.arg("brightness").toInt(), 10, 255);
+  if (server.hasArg("power"))      oledPowerOn = (server.arg("power") == "1");
+  if (server.hasArg("invert"))     oledInvert = (server.arg("invert") == "1");
+  saveSettings();
+  if (!oledPresent) initOledDisplay();
+  oledApplyDisplayFlags();
+  oledScrollX = 128;
+  oledRenderFrame();
+  String msg = oledPresent
+    ? ("Updated OLED: \"" + oledText + "\" | Size " + String(oledTextSize) + "x | " + String(oledScrollMode ? "Scroll R->L" : "Static"))
+    : ("Saved settings, but no SSD1306 detected on SDA=GPIO" + String(oledSdaPin) + " SCL=GPIO" + String(oledSclPin));
+  server.send(200, "text/plain", msg);
+}
+
+static void handleOledPinsSave() {
+  if (!ensureAuth()) return;
+  int sda = server.arg("sda").toInt();
+  int scl = server.arg("scl").toInt();
+  if (sda >= 0 && sda <= 21 && scl >= 0 && scl <= 21 && sda != scl) {
+    oledSdaPin = (uint8_t)sda;
+    oledSclPin = (uint8_t)scl;
+    saveSettings();
+    initOledDisplay();
+  }
+  server.sendHeader("Location", "/oled");
+  server.send(303);
+}
+
 static void setupWebServer() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/wifi", HTTP_GET, handleWifiPage);
@@ -1163,6 +1542,9 @@ static void setupWebServer() {
   server.on("/update-url", HTTP_POST, handleUpdateFromUrl);
   server.on("/firebase", HTTP_GET, handleFirebasePage);
   server.on("/firebase", HTTP_POST, handleFirebaseSave);
+  server.on("/oled", HTTP_GET, handleOledPage);
+  server.on("/api/oled", HTTP_POST, handleOledApi);
+  server.on("/oled/pins", HTTP_POST, handleOledPinsSave);
   server.on("/api/led", HTTP_POST, []() {
     if (!ensureAuth()) return;
     bool on = (server.arg("on") == "1");
@@ -1216,6 +1598,7 @@ void setup() {
     announceToHub();
   }
 
+  initOledDisplay();
   setupWebServer();
 }
 
@@ -1234,6 +1617,7 @@ void loop() {
   }
 
   unsigned long now = millis();
+  if (!otaActive) serviceOled(now);
 
   if (otaActive && (now - otaLastActivityMs > OTA_TIMEOUT_MS)) {
     Update.abort();

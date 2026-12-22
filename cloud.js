@@ -34,6 +34,7 @@
     ['', 'C3 Home & Controls', 'Live status, Blue LED toggle & 3.3V multimeter pin tester'],
     ['wifi', 'C3 Wi-Fi Settings', 'View, add & remove saved Wi-Fi networks on the C3'],
     ['update', 'C3 Direct .bin Upload', 'Upload .bin directly or flash HTTPS URL (no Hub needed)'],
+    ['oled', 'C3 OLED Display', 'Type words, change text size (1x-6x) & scroll right-to-left on 0.96" SSD1306'],
     ['firebase', 'C3 Firebase & Auto-OTA', 'Firebase host, GitHub auto-update repo & power preset'],
   ];
 

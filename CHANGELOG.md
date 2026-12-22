@@ -1,3 +1,8 @@
+## v3.31.0 (ESP32-C3 0.96" I2C SSD1306 OLED Web Controller — C3 v2.4.0 #10)
+- **ESP32-C3 Super Mini (`c3_node.ino` v2.4.0 `#10`)**:
+  - Built-in zero-library 0.96" 128×64 I2C SSD1306 OLED driver (`Wire.h` only, 5×7 scalable font, ~3 KB flash — fits easily in the 1.25 MB default OTA slot).
+  - New **`/oled`** web page (also linked in the Dashboard's ESP32-C3 Super Mini card): type any words to scroll smoothly **right-to-left**, adjust **text size (`1x` / 8px to `6x` / 48px)**, pick scroll speed (Slow / Normal / Fast / Turbo) or Static Centered mode, adjust brightness/invert/power, and configure I2C SDA/SCL pins (defaults to **SDA = GPIO 6, SCL = GPIO 7**, auto-detects `0x3C` / `0x3D`), all persisted in NVS.
+
 ## v3.30.2 (Hotfix — `userZoomedYMap` Map vs. WeakMap)
 - **Dashboard (`charts.js`)**: Changed `userZoomedYMap` from `new WeakMap()` to `new Map()` so `userZoomedYMap.clear()` works in `applyRangeSelection()` and `resetView()` (fixing `Fetch failed: userZoomedYMap.clear is not a function`). Firmware files unchanged.
 
