@@ -54,9 +54,9 @@
   };
 #endif
 
-#define C3_FW_VERSION "2.5.0"
-#define C3_FW_BUILD   12
-#define FW_NAME       C3_FW_VERSION "#12"
+#define C3_FW_VERSION "2.5.2"
+#define C3_FW_BUILD   14
+#define FW_NAME       C3_FW_VERSION "#14"
 #define LED_PIN       8         // ESP32-C3 Super Mini onboard blue LED (active LOW)
 #define ESPNOW_MAGIC  0xE5
 #define OTA_CHUNK_MAX 224
@@ -110,6 +110,9 @@ static String currentPowerPreset  = "normal"; // "normal" (160MHz) or "low" (80M
 static String preferredSsid       = "";
 static String currentGhRepo       = "metro-pencil/Fetch";
 static String currentGhBranch     = "main";
+static bool   webAuthEnabled      = true;
+static String webAuthUser         = OTA_USERNAME_DEFAULT;
+static String webAuthPass         = OTA_PASSWORD_DEFAULT;
 
 // Direct Wi-Fi Cloud OTA state (published live to /c3Status.json)
 static String otaState            = "idle"; // idle | checking | downloading | flashing | ok | error
@@ -506,6 +509,10 @@ static void loadSettings() {
   oledContrast       = prefs.getUChar("oledCtr", 200);
   oledSdaPin         = prefs.getUChar("oledSda", 6);
   oledSclPin         = prefs.getUChar("oledScl", 7);
+  webAuthEnabled     = prefs.getBool("authEn", true);
+  webAuthUser        = prefs.getString("authUser", OTA_USERNAME_DEFAULT);
+  webAuthPass        = prefs.getString("authPass", OTA_PASSWORD_DEFAULT);
+  if (webAuthUser.length() == 0) webAuthUser = OTA_USERNAME_DEFAULT;
   prefs.end();
   currentFirebaseHost = cleanHost(currentFirebaseHost);
   applyPowerPreset(currentPowerPreset);
@@ -529,6 +536,9 @@ static void saveSettings() {
   prefs.putUChar("oledCtr", oledContrast);
   prefs.putUChar("oledSda", oledSdaPin);
   prefs.putUChar("oledScl", oledSclPin);
+  prefs.putBool("authEn", webAuthEnabled);
+  prefs.putString("authUser", webAuthUser);
+  prefs.putString("authPass", webAuthPass);
   prefs.end();
 }
 
@@ -1150,7 +1160,8 @@ static String pageShell(const String& title, const String& bodyHtml) {
 }
 
 static bool ensureAuth() {
-  if (server.authenticate(OTA_USERNAME_DEFAULT, OTA_PASSWORD_DEFAULT)) return true;
+  if (!webAuthEnabled) return true;
+  if (server.authenticate(webAuthUser.c_str(), webAuthPass.c_str())) return true;
   server.requestAuthentication(DIGEST_AUTH, "ESP32-C3 Super Mini");
   return false;
 }
@@ -1194,7 +1205,33 @@ static void handleRoot() {
        "  btn.className = ledOn ? '' : 'sec';"
        "}"
        "</script>";
+  b += "<div class='card'><b>Login &amp; Password</b>"
+       "<div class='row'><span>Login Protection</span><b>" + String(webAuthEnabled ? ("Enabled (" + htmlEsc(webAuthUser) + ")") : "Disabled (No Password)") + "</b></div>"
+       "<form method='POST' action='/auth/save'>"
+       "<label style='display:flex;align-items:center;gap:8px;margin:8px 0 10px;font-size:14px;'>"
+       "<input type='checkbox' name='enabled' value='1'" + String(webAuthEnabled ? " checked" : "") + "> Require Login Password"
+       "</label>"
+       "<label>Username</label>"
+       "<input type='text' name='user' maxlength='48' value='" + htmlEsc(webAuthUser) + "' placeholder='Username'>"
+       "<label>New Password</label>"
+       "<input type='password' name='pass' maxlength='64' placeholder='Leave blank to keep current password'>"
+       "<small style='display:block;margin-bottom:8px;'>Uncheck &quot;Require Login Password&quot; and save to open the C3 website without any login prompt.</small>"
+       "<input type='submit' class='ok' value='Save Login Settings'>"
+       "</form></div>";
   server.send(200, "text/html; charset=utf-8", pageShell("ESP32-C3 Super Mini", b));
+}
+
+static void handleAuthSave() {
+  if (!ensureAuth()) return;
+  webAuthEnabled = (server.arg("enabled") == "1");
+  String u = server.arg("user");
+  u.trim();
+  if (u.length() > 0) webAuthUser = u.substring(0, 48);
+  String p = server.arg("pass");
+  if (p.length() > 0) webAuthPass = p.substring(0, 64);
+  saveSettings();
+  server.sendHeader("Location", "/");
+  server.send(303);
 }
 
 static void handleWifiPage() {
@@ -1432,30 +1469,39 @@ static int hexNibble(char c) {
 }
 
 static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
-<div class='card'><b>Picture &amp; Video to OLED (128&times;64 B&amp;W)</b>
-<small style='display:block;margin:4px 0 8px;'>Attach any picture (JPG/PNG/GIF/WebP) or video (MP4/WebM/MOV). Your browser converts it to exact 128&times;64 1-bit B&amp;W and sends frames straight to the OLED.</small>
-<input type='file' id='mediaFile' accept='image/*,video/*' style='width:100%;margin:4px 0 10px;'>
-<div style='background:#000;border:2px solid #334155;border-radius:8px;padding:6px;display:flex;justify-content:center;margin-bottom:10px;'>
-  <canvas id='oledPrev' width='128' height='64' style='width:100%;max-width:384px;aspect-ratio:2/1;image-rendering:pixelated;background:#000;'></canvas>
+<div class='card'><b>Picture &amp; Video to OLED (<span id='oledResLbl'>128&times;64</span> B&amp;W)</b>
+<small style='display:block;margin:4px 0 8px;'>Preview is rendered bit-for-bit from the exact 1-bit OLED buffer at integer pixel scale so every pixel matches your physical display 1:1.</small>
+<input type='file' id='mediaFile' accept='image/*,video/*' style='width:100%;margin:4px 0 8px;'>
+<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:12px;'>
+  <span id='oledScaleInfo'>Exact 2&times; integer scale (256&times;128 px)</span>
+  <div style='display:flex;gap:6px;'>
+    <button type='button' id='btnScale1' class='sec' style='padding:3px 8px;font-size:12px;'>1&times; (1:1 px)</button>
+    <button type='button' id='btnScale2' class='ok' style='padding:3px 8px;font-size:12px;'>2&times; (Exact)</button>
+  </div>
+</div>
+<div style='background:#000;border:2px solid #334155;border-radius:8px;padding:8px;display:flex;justify-content:center;overflow-x:auto;margin-bottom:10px;'>
+  <canvas id='oledPrev' width='128' height='64' style='width:256px;height:128px;image-rendering:pixelated;image-rendering:crisp-edges;background:#000;flex-shrink:0;'></canvas>
 </div>
 <div style='display:grid;grid-template-columns:1fr 1fr;gap:8px;'>
   <div><label>Fit Mode</label>
     <select id='mFit'>
       <option value='contain' selected>Contain (Fit inside)</option>
       <option value='cover'>Cover (Fill &amp; crop)</option>
-      <option value='stretch'>Stretch (128&times;64)</option>
+      <option value='stretch'>Stretch (Fill screen)</option>
     </select>
   </div>
   <div><label>B&amp;W Conversion</label>
     <select id='mDither'>
-      <option value='fs' selected>Floyd-Steinberg Dither</option>
-      <option value='thresh'>Sharp Threshold</option>
+      <option value='otsu' selected>Solid B&amp;W (Auto)</option>
+      <option value='thresh'>Solid B&amp;W (Manual)</option>
+      <option value='fs'>Floyd-Steinberg (Photos)</option>
     </select>
   </div>
 </div>
-<label>Threshold / Brightness: <b id='mThrVal'>128</b></label>
+<label><span id='mThrTitle'>Threshold / Offset</span>: <b id='mThrVal'>128</b></label>
 <input type='range' id='mThr' min='10' max='245' value='128' style='width:100%;margin:4px 0 8px;'>
 <div style='display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin-bottom:10px;font-size:14px;'>
+  <label style='margin:0;'><input type='checkbox' id='mCrisp' checked> Crisp Pixels (No Blur)</label>
   <label style='margin:0;'><input type='checkbox' id='mInv'> Invert B&amp;W</label>
   <label id='vidLoopWrap' style='margin:0;display:none;'><input type='checkbox' id='mLoop' checked> Loop Video</label>
   <label id='vidFpsWrap' style='margin:0;display:none;'>FPS:
@@ -1473,15 +1519,16 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
   <button type='button' id='btnStopVid' class='sec' style='display:none;'>Stop Video</button>
 </div>
 <video id='mVid' playsinline muted style='display:none;'></video>
-<pre id='mediaOut'>Attach an image or video to preview.</pre>
+<pre id='mediaOut'>Loading OLED dimensions...</pre>
 </div>
 <script>
 (function(){
+  let OLED_W=128, OLED_H=64, prevScale=2;
   const fileEl=document.getElementById('mediaFile');
   const prev=document.getElementById('oledPrev');
   const pctx=prev.getContext('2d');
   const work=document.createElement('canvas');
-  work.width=128;work.height=64;
+  work.width=OLED_W;work.height=OLED_H;
   const wctx=work.getContext('2d',{willReadFrequently:true});
   const vid=document.getElementById('mVid');
   const out=document.getElementById('mediaOut');
@@ -1491,80 +1538,161 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
   const fitEl=document.getElementById('mFit');
   const dithEl=document.getElementById('mDither');
   const thrEl=document.getElementById('mThr');
+  const crispEl=document.getElementById('mCrisp');
   const invEl=document.getElementById('mInv');
   const loopEl=document.getElementById('mLoop');
   const fpsEl=document.getElementById('mFps');
   let curImg=null, isVid=false, streaming=false, objUrl=null, lastHex='', sentFrames=0, fpsStart=0;
 
+  function applyCanvasScale(sc){
+    prevScale=sc;
+    prev.width=OLED_W; prev.height=OLED_H;
+    work.width=OLED_W; work.height=OLED_H;
+    prev.style.width=(OLED_W*sc)+'px';
+    prev.style.height=(OLED_H*sc)+'px';
+    document.getElementById('oledResLbl').innerHTML=OLED_W+'&times;'+OLED_H;
+    document.getElementById('oledScaleInfo').innerHTML='Exact '+sc+'&times; integer scale ('+(OLED_W*sc)+'&times;'+(OLED_H*sc)+' px)';
+    document.getElementById('btnScale1').className=(sc===1?'ok':'sec');
+    document.getElementById('btnScale2').className=(sc===2?'ok':'sec');
+  }
+  document.getElementById('btnScale1').onclick=function(){applyCanvasScale(1);refreshPreview();};
+  document.getElementById('btnScale2').onclick=function(){applyCanvasScale(2);refreshPreview();};
+
+  fetch('/api/oled/info').then(r=>r.ok?r.json():null).then(info=>{
+    if(info && info.width && info.height){
+      OLED_W=info.width; OLED_H=info.height;
+    }
+    applyCanvasScale(2);
+    out.textContent='OLED ready ('+OLED_W+'x'+OLED_H+'). Attach an image or video to preview.';
+  }).catch(()=>{
+    applyCanvasScale(2);
+    out.textContent='Attach an image or video to preview.';
+  });
+
+  function computeOtsuThreshold(gray){
+    const hist=new Int32Array(256);
+    const total=gray.length;
+    for(let i=0;i<total;i++){
+      const v=Math.max(0,Math.min(255,Math.round(gray[i])));
+      hist[v]++;
+    }
+    let sum=0;
+    for(let i=0;i<256;i++) sum+=i*hist[i];
+    let sumB=0, wB=0, maxVar=-1, best=128;
+    for(let t=0;t<256;t++){
+      wB+=hist[t];
+      if(wB===0) continue;
+      const wF=total-wB;
+      if(wF===0) break;
+      sumB+=t*hist[t];
+      const mB=sumB/wB;
+      const mF=(sum-sumB)/wF;
+      const diff=mB-mF;
+      const v=wB*wF*diff*diff;
+      if(v>maxVar){maxVar=v;best=t;}
+    }
+    return best;
+  }
+
   function drawSourceToWork(src,sw,sh){
+    wctx.imageSmoothingEnabled=!crispEl.checked;
     wctx.fillStyle='#000';
-    wctx.fillRect(0,0,128,64);
+    wctx.fillRect(0,0,OLED_W,OLED_H);
     const mode=fitEl.value;
-    let dx=0,dy=0,dw=128,dh=64;
+    let dx=0,dy=0,dw=OLED_W,dh=OLED_H;
     if(mode==='contain'){
-      const s=Math.min(128/sw,64/sh);
-      dw=sw*s;dh=sh*s;dx=(128-dw)/2;dy=(64-dh)/2;
+      const s=Math.min(OLED_W/sw,OLED_H/sh);
+      dw=Math.round(sw*s);dh=Math.round(sh*s);
+      dx=Math.floor((OLED_W-dw)/2);dy=Math.floor((OLED_H-dh)/2);
     }else if(mode==='cover'){
-      const s=Math.max(128/sw,64/sh);
-      dw=sw*s;dh=sh*s;dx=(128-dw)/2;dy=(64-dh)/2;
+      const s=Math.max(OLED_W/sw,OLED_H/sh);
+      dw=Math.round(sw*s);dh=Math.round(sh*s);
+      dx=Math.floor((OLED_W-dw)/2);dy=Math.floor((OLED_H-dh)/2);
     }
     wctx.drawImage(src,dx,dy,dw,dh);
   }
 
   function convertWorkToOled(){
-    const img=wctx.getImageData(0,0,128,64);
+    const N=OLED_W*OLED_H;
+    const img=wctx.getImageData(0,0,OLED_W,OLED_H);
     const d=img.data;
-    const gray=new Float32Array(128*64);
-    const thr=parseInt(thrEl.value,10);
+    const gray=new Float32Array(N);
+    const sliderVal=parseInt(thrEl.value,10);
     const inv=invEl.checked;
-    const useFs=(dithEl.value==='fs');
-    for(let i=0;i<128*64;i++){
+    const mode=dithEl.value;
+    for(let i=0;i<N;i++){
       const o=i*4;
       gray[i]=0.299*d[o]+0.587*d[o+1]+0.114*d[o+2];
     }
-    const buf=new Uint8Array(1024);
-    const pImg=pctx.createImageData(128,64);
-    const pd=pImg.data;
-    for(let y=0;y<64;y++){
-      for(let x=0;x<128;x++){
-        const idx=y*128+x;
-        const old=gray[idx];
-        let on=old>=thr;
-        if(useFs){
-          const newV=on?255:0;
-          const err=old-newV;
-          if(x+1<128) gray[idx+1]+=err*7/16;
-          if(y+1<64){
-            if(x>0) gray[idx+127]+=err*3/16;
-            gray[idx+128]+=err*5/16;
-            if(x+1<128) gray[idx+129]+=err*1/16;
+    const buf=new Uint8Array((OLED_W*OLED_H)>>3);
+    if(mode==='fs'){
+      // Brightness offset (-118..+117) + deadzone clamping so solid dark/light areas never dither
+      const bias=sliderVal-128;
+      for(let i=0;i<N;i++){
+        let v=gray[i]+bias;
+        if(v<=16) v=0;
+        else if(v>=239) v=255;
+        gray[i]=v;
+      }
+      for(let y=0;y<OLED_H;y++){
+        for(let x=0;x<OLED_W;x++){
+          const idx=y*OLED_W+x;
+          const old=gray[idx];
+          let on=old>=128;
+          const err=old-(on?255:0);
+          if(x+1<OLED_W) gray[idx+1]+=err*7/16;
+          if(y+1<OLED_H){
+            if(x>0) gray[idx+OLED_W-1]+=err*3/16;
+            gray[idx+OLED_W]+=err*5/16;
+            if(x+1<OLED_W) gray[idx+OLED_W+1]+=err*1/16;
           }
+          if(inv) on=!on;
+          if(on) buf[x+(y>>3)*OLED_W]|=(1<<(y&7));
         }
-        if(inv) on=!on;
-        if(on){
-          buf[x+(y>>3)*128]|=(1<<(y&7));
-          const po=idx*4;
-          pd[po]=56;pd[po+1]=189;pd[po+2]=248;pd[po+3]=255;
-        }else{
-          const po=idx*4;
-          pd[po]=0;pd[po+1]=0;pd[po+2]=0;pd[po+3]=255;
+      }
+    }else{
+      const thr=(mode==='otsu')
+        ? Math.max(1,Math.min(254,computeOtsuThreshold(gray)+(sliderVal-128)))
+        : sliderVal;
+      for(let y=0;y<OLED_H;y++){
+        for(let x=0;x<OLED_W;x++){
+          let on=gray[y*OLED_W+x]>=thr;
+          if(inv) on=!on;
+          if(on) buf[x+(y>>3)*OLED_W]|=(1<<(y&7));
         }
       }
     }
+
+    // Render preview canvas BIT-FOR-BIT directly from buf[] so it is a guaranteed 1:1 OLED replica
+    const pImg=pctx.createImageData(OLED_W,OLED_H);
+    const pd=pImg.data;
+    for(let y=0;y<OLED_H;y++){
+      const pageOff=(y>>3)*OLED_W;
+      const bitMask=1<<(y&7);
+      for(let x=0;x<OLED_W;x++){
+        const on=(buf[pageOff+x]&bitMask)!==0;
+        const po=(y*OLED_W+x)*4;
+        if(on){pd[po]=56;pd[po+1]=189;pd[po+2]=248;pd[po+3]=255;}
+        else{pd[po]=0;pd[po+1]=0;pd[po+2]=0;pd[po+3]=255;}
+      }
+    }
     pctx.putImageData(pImg,0,0);
+
     let hex='';
-    for(let i=0;i<1024;i++) hex+=buf[i].toString(16).padStart(2,'0');
+    for(let i=0;i<buf.length;i++) hex+=buf[i].toString(16).padStart(2,'0');
     lastHex=hex;
     return hex;
   }
 
   function refreshPreview(){
-    document.getElementById('mThrVal').textContent=thrEl.value;
+    const mode=dithEl.value;
+    document.getElementById('mThrTitle').textContent=(mode==='thresh'?'Threshold':'Brightness Offset');
+    document.getElementById('mThrVal').textContent=(mode==='thresh'?thrEl.value:((parseInt(thrEl.value,10)-128)>=0?'+':'')+(parseInt(thrEl.value,10)-128));
     if(curImg && !isVid){
       drawSourceToWork(curImg,curImg.naturalWidth||curImg.width,curImg.naturalHeight||curImg.height);
       convertWorkToOled();
     }else if(isVid && vid.readyState>=2){
-      drawSourceToWork(vid,vid.videoWidth||128,vid.videoHeight||64);
+      drawSourceToWork(vid,vid.videoWidth||OLED_W,vid.videoHeight||OLED_H);
       convertWorkToOled();
     }
   }
@@ -1583,7 +1711,7 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
         else{stopVideo();break;}
       }
       if(vid.readyState>=2){
-        drawSourceToWork(vid,vid.videoWidth||128,vid.videoHeight||64);
+        drawSourceToWork(vid,vid.videoWidth||OLED_W,vid.videoHeight||OLED_H);
         const hex=convertWorkToOled();
         try{
           await pushFrame(hex);
@@ -1629,7 +1757,7 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
       vid.loop=loopEl.checked;
       vid.onloadeddata=function(){
         refreshPreview();
-        out.textContent='Video ready ('+vid.videoWidth+'x'+vid.videoHeight+' -> 128x64 B&W). Click Stream Video to OLED.';
+        out.textContent='Video ready ('+vid.videoWidth+'x'+vid.videoHeight+' -> '+OLED_W+'x'+OLED_H+' B&W). Click Stream Video to OLED.';
       };
     }else{
       isVid=false;
@@ -1641,18 +1769,18 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
       im.onload=function(){
         curImg=im;
         refreshPreview();
-        out.textContent='Image ready ('+im.naturalWidth+'x'+im.naturalHeight+' -> 128x64 B&W). Click Send Image to OLED.';
+        out.textContent='Image ready ('+im.naturalWidth+'x'+im.naturalHeight+' -> '+OLED_W+'x'+OLED_H+' B&W). Click Send Image to OLED.';
       };
       im.src=objUrl;
     }
   };
 
-  [fitEl,dithEl,thrEl,invEl].forEach(el=>el.addEventListener('input',refreshPreview));
+  [fitEl,dithEl,thrEl,crispEl,invEl].forEach(el=>el.addEventListener('input',refreshPreview));
   loopEl.addEventListener('change',()=>{vid.loop=loopEl.checked;});
 
   btnImg.onclick=async function(){
     if(!lastHex) return;
-    out.textContent='Sending 128x64 frame to OLED...';
+    out.textContent='Sending '+OLED_W+'x'+OLED_H+' frame to OLED...';
     try{
       await pushFrame(lastHex);
       out.textContent='Image displayed on OLED!';
@@ -1674,6 +1802,13 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
 })();
 </script>
 )rawliteral";
+
+static void handleOledInfoApi() {
+  if (!ensureAuth()) return;
+  String j = "{\"width\":128,\"height\":64,\"pages\":8,\"present\":" + String(oledPresent ? "true" : "false") +
+             ",\"addr\":\"0x" + String(oledAddr, HEX) + "\"}";
+  server.send(200, "application/json", j);
+}
 
 static void handleOledFrameApi() {
   if (!ensureAuth()) return;
@@ -1816,6 +1951,7 @@ static void handleOledPinsSave() {
 
 static void setupWebServer() {
   server.on("/", HTTP_GET, handleRoot);
+  server.on("/auth/save", HTTP_POST, handleAuthSave);
   server.on("/wifi", HTTP_GET, handleWifiPage);
   server.on("/wifi/add", HTTP_POST, handleWifiAdd);
   server.on("/wifi/remove", HTTP_POST, handleWifiRemove);
@@ -1826,6 +1962,7 @@ static void setupWebServer() {
   server.on("/firebase", HTTP_POST, handleFirebaseSave);
   server.on("/oled", HTTP_GET, handleOledPage);
   server.on("/api/oled", HTTP_POST, handleOledApi);
+  server.on("/api/oled/info", HTTP_GET, handleOledInfoApi);
   server.on("/api/oled/frame", HTTP_POST, handleOledFrameApi);
   server.on("/oled/pins", HTTP_POST, handleOledPinsSave);
   server.on("/api/led", HTTP_POST, []() {

@@ -1,3 +1,10 @@
+## v3.34.2 (C3 Editable Login Credentials & Disable-Password Option — `c3_node.ino` v2.5.2 `#14`)
+- **Login & Password Card (`/`)**: Added an NVS-backed **Login & Password** section on the C3 home page (`POST /auth/save`) to change the web UI username and password at any time, plus a **Require Login Password** toggle to disable authentication completely when desired.
+
+## v3.34.1 (OLED 1:1 Pixel-Exact Preview & Solid B&W Fix — `c3_node.ino` v2.5.1 `#13`)
+- **Solid Single-Color B&W Conversion**: Switched default from Floyd-Steinberg dithering to **Solid B&W (Auto Otsu)** plus **Solid B&W (Manual)**, and added **Crisp Pixels (No Blur)** (`imageSmoothingEnabled = false`) so uniform backgrounds and B&W pixel art stay 100% solid with zero stray dots. Fixed Floyd-Steinberg brightness offset and near-black/near-white deadzone clamping when photo dithering is selected.
+- **Exact 1:1 OLED Preview + `/api/oled/info`**: Added `GET /api/oled/info` so the web UI queries the C3's live OLED dimensions (`128×64`), renders the preview canvas **bit-for-bit directly from the packed 1-bit OLED buffer**, and locks CSS display to exact **1× (`128×64 px`)** or **2× (`256×128 px`)** integer scaling instead of fractional stretching.
+
 ## v3.34.0 (ESP32-C3 OLED Picture & Live Video Streaming — `c3_node.ino` v2.5.0 `#12`)
 - **Browser-Side 128×64 B&W Converter (`/oled`)**: Attach any image (JPG/PNG/GIF/WebP) or video (MP4/WebM/MOV) right in the C3 web UI. Converts in-browser to an exact 128×64 1-bit SSD1306 framebuffer with live blue-on-black OLED preview, Fit Mode (`Contain` / `Cover` / `Stretch`), `Floyd-Steinberg` dithering or `Threshold`, brightness slider, and B&W invert.
 - **Live Video Streaming (`POST /api/oled/frame`)**: Streams 128×64 1-bit frames sequentially over local Wi-Fi at selectable 5–15 FPS with loop support and live FPS readout; upgraded `oledFlush()` to 32-byte I2C bursts for faster refresh.
