@@ -54,9 +54,9 @@
   };
 #endif
 
-#define C3_FW_VERSION "2.4.0"
-#define C3_FW_BUILD   10
-#define FW_NAME       C3_FW_VERSION "#10"
+#define C3_FW_VERSION "2.4.1"
+#define C3_FW_BUILD   11
+#define FW_NAME       C3_FW_VERSION "#11"
 #define LED_PIN       8         // ESP32-C3 Super Mini onboard blue LED (active LOW)
 #define ESPNOW_MAGIC  0xE5
 #define OTA_CHUNK_MAX 224
@@ -476,7 +476,7 @@ static void applyPowerPreset(const String& preset) {
   if (preset == "low") {
     currentPowerPreset = "low";
     setCpuFrequencyMhz(80);
-    WiFi.setSleep(!espNowReady);
+    WiFi.setSleep(false); // keep modem sleep off so ESP-NOW stays responsive
   } else {
     currentPowerPreset = "normal";
     setCpuFrequencyMhz(160);
@@ -1318,7 +1318,7 @@ static void handleUpdatePage() {
 static void handleUpdateUpload() {
   HTTPUpload& up = server.upload();
   if (up.status == UPLOAD_FILE_START) {
-    if (!ensureAuth()) { httpOtaFailed = true; httpOtaMsg = "Auth required"; return; }
+    if (!ensureAuth()) { httpOtaFailed = true; httpOtaError = "Auth required"; return; }
     httpOtaFailed = false;
     httpOtaError = "";
     digitalWrite(LED_PIN, LOW);

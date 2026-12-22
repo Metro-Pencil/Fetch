@@ -1,3 +1,6 @@
+## v3.31.1 (Hotfix — `c3_node.ino` v2.4.1 `#11` Compile Fix)
+- **ESP32-C3 (`c3_node.ino` v2.4.1 `#11`)**: Fixed two undeclared identifier compile errors (`espNowReady` -> `WiFi.setSleep(false)` and `httpOtaMsg` -> `httpOtaError`).
+
 ## v3.31.0 (ESP32-C3 0.96" I2C SSD1306 OLED Web Controller — C3 v2.4.0 #10)
 - **ESP32-C3 Super Mini (`c3_node.ino` v2.4.0 `#10`)**:
   - Built-in zero-library 0.96" 128×64 I2C SSD1306 OLED driver (`Wire.h` only, 5×7 scalable font, ~3 KB flash — fits easily in the 1.25 MB default OTA slot).
