@@ -54,9 +54,9 @@
   };
 #endif
 
-#define C3_FW_VERSION "2.5.3"
-#define C3_FW_BUILD   15
-#define FW_NAME       C3_FW_VERSION "#15"
+#define C3_FW_VERSION "2.5.4"
+#define C3_FW_BUILD   16
+#define FW_NAME       C3_FW_VERSION "#16"
 #define LED_PIN       8         // ESP32-C3 Super Mini onboard blue LED (active LOW)
 #define ESPNOW_MAGIC  0xE5
 #define OTA_CHUNK_MAX 224
@@ -1733,10 +1733,14 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
     }
   }
 
+  let activeFramePromise=null;
   async function pushFrame(hex){
-    const r=await fetch('/api/oled/frame',{method:'POST',headers:{'Content-Type':'text/plain'},body:hex});
-    if(!r.ok) throw new Error('HTTP '+r.status);
-    return r;
+    const p=fetch('/api/oled/frame',{method:'POST',headers:{'Content-Type':'text/plain'},body:hex}).then(r=>{
+      if(!r.ok) throw new Error('HTTP '+r.status);
+      return r;
+    });
+    activeFramePromise=p;
+    try{return await p;}finally{if(activeFramePromise===p) activeFramePromise=null;}
   }
 
   async function streamLoop(){
@@ -1749,6 +1753,7 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
       if(vid.readyState>=2){
         drawSourceToWork(vid,vid.videoWidth||OLED_W,vid.videoHeight||OLED_H);
         const hex=convertWorkToOled();
+        if(!streaming) break;
         try{
           await pushFrame(hex);
           sentFrames++;
@@ -1773,6 +1778,7 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
     btnPlay.disabled=false;
     btnStop.disabled=true;
     if(isVid && sentFrames>0) out.textContent='Video paused ('+sentFrames+' frames sent).';
+    return activeFramePromise ? activeFramePromise.catch(()=>{}) : Promise.resolve();
   }
   window.stopOledVideoStream=stopVideo;
 
@@ -1864,9 +1870,12 @@ static void handleOledFrameApi() {
     oledBuf[i] = (uint8_t)((hi << 4) | lo);
   }
   if (!oledPresent) initOledDisplay();
-  if (!oledPowerOn) {
+  if (oledPresent) {
     oledPowerOn = true;
-    oledApplyDisplayFlags();
+    oledSendCmd(0xAF);         // Display ON
+    oledSendCmd(0xA6);         // Normal polarity: bit 1 = LIT, bit 0 = BLACK (matches browser 1:1)
+    oledSendCmd(0x81);
+    oledSendCmd(oledContrast);
   }
   oledMediaMode = 1;
   oledFlush();
@@ -1927,7 +1936,7 @@ static void handleOledPage() {
        "</form></div>";
 
   b += "<script>"
-       "async function sendOled(params){if(window.stopOledVideoStream)window.stopOledVideoStream();"
+       "async function sendOled(params){if(window.stopOledVideoStream)await window.stopOledVideoStream();"
        "  const out=document.getElementById('oledOut');"
        "  out.textContent='Updating OLED...';"
        "  const r=await fetch('/api/oled',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:params});"
@@ -1962,6 +1971,8 @@ static void handleOledApi() {
   if (server.hasArg("invert"))     oledInvert = (server.arg("invert") == "1");
   saveSettings();
   if (!oledPresent) initOledDisplay();
+  oledMediaMode = 0;
+  lastOledFrameMs = 0;
   oledApplyDisplayFlags();
   oledScrollX = 128;
   oledRenderFrame();
