@@ -54,9 +54,9 @@
   };
 #endif
 
-#define C3_FW_VERSION "2.4.1"
-#define C3_FW_BUILD   11
-#define FW_NAME       C3_FW_VERSION "#11"
+#define C3_FW_VERSION "2.5.0"
+#define C3_FW_BUILD   12
+#define FW_NAME       C3_FW_VERSION "#12"
 #define LED_PIN       8         // ESP32-C3 Super Mini onboard blue LED (active LOW)
 #define ESPNOW_MAGIC  0xE5
 #define OTA_CHUNK_MAX 224
@@ -216,6 +216,7 @@ static uint8_t oledSpeedPreset  = 2;     // 1=Slow, 2=Normal, 3=Fast, 4=Turbo
 static int     oledScrollX      = 128;
 static unsigned long lastOledFrameMs = 0;
 static uint8_t oledBuf[1024];            // 128 * 64 / 8 framebuffer
+static uint8_t oledMediaMode    = 0;     // 0 = Text/Marquee, 1 = Image / Live Video Frame
 
 // Standard 5x7 ASCII font (0x20..0x7E)
 static const uint8_t OLED_FONT5X7[95][5] = {
@@ -327,10 +328,10 @@ static void oledFlush() {
   if (!oledPresent) return;
   oledSendCmd(0x21); oledSendCmd(0); oledSendCmd(127); // Column 0..127
   oledSendCmd(0x22); oledSendCmd(0); oledSendCmd(7);   // Page 0..7
-  for (int i = 0; i < 1024; i += 16) {
+  for (int i = 0; i < 1024; i += 32) {
     Wire.beginTransmission(oledAddr);
     Wire.write(0x40);
-    Wire.write(&oledBuf[i], 16);
+    Wire.write(&oledBuf[i], 32);
     Wire.endTransmission();
   }
 }
@@ -425,6 +426,7 @@ static bool initOledDisplay() {
   };
   for (size_t i = 0; i < sizeof(initSeq); i++) oledSendCmd(initSeq[i]);
   oledApplyDisplayFlags();
+  oledMediaMode = 0;
   oledScrollX = 128;
   oledRenderFrame();
   Serial.printf("[OLED] SSD1306 128x64 ready at 0x%02X (SDA=GPIO%u, SCL=GPIO%u)\n", oledAddr, oledSdaPin, oledSclPin);
@@ -432,7 +434,7 @@ static bool initOledDisplay() {
 }
 
 static void serviceOled(unsigned long now) {
-  if (!oledPresent || !oledPowerOn || !oledScrollMode || oledText.length() == 0) return;
+  if (!oledPresent || !oledPowerOn || oledMediaMode != 0 || !oledScrollMode || oledText.length() == 0) return;
   unsigned long frameMs = 45;
   int stepPx = 2;
   if (oledSpeedPreset == 1)      { frameMs = 70; stepPx = 1; }
@@ -1421,6 +1423,285 @@ static void handleFirebaseSave() {
 }
 
 
+
+static int hexNibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
+<div class='card'><b>Picture &amp; Video to OLED (128&times;64 B&amp;W)</b>
+<small style='display:block;margin:4px 0 8px;'>Attach any picture (JPG/PNG/GIF/WebP) or video (MP4/WebM/MOV). Your browser converts it to exact 128&times;64 1-bit B&amp;W and sends frames straight to the OLED.</small>
+<input type='file' id='mediaFile' accept='image/*,video/*' style='width:100%;margin:4px 0 10px;'>
+<div style='background:#000;border:2px solid #334155;border-radius:8px;padding:6px;display:flex;justify-content:center;margin-bottom:10px;'>
+  <canvas id='oledPrev' width='128' height='64' style='width:100%;max-width:384px;aspect-ratio:2/1;image-rendering:pixelated;background:#000;'></canvas>
+</div>
+<div style='display:grid;grid-template-columns:1fr 1fr;gap:8px;'>
+  <div><label>Fit Mode</label>
+    <select id='mFit'>
+      <option value='contain' selected>Contain (Fit inside)</option>
+      <option value='cover'>Cover (Fill &amp; crop)</option>
+      <option value='stretch'>Stretch (128&times;64)</option>
+    </select>
+  </div>
+  <div><label>B&amp;W Conversion</label>
+    <select id='mDither'>
+      <option value='fs' selected>Floyd-Steinberg Dither</option>
+      <option value='thresh'>Sharp Threshold</option>
+    </select>
+  </div>
+</div>
+<label>Threshold / Brightness: <b id='mThrVal'>128</b></label>
+<input type='range' id='mThr' min='10' max='245' value='128' style='width:100%;margin:4px 0 8px;'>
+<div style='display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin-bottom:10px;font-size:14px;'>
+  <label style='margin:0;'><input type='checkbox' id='mInv'> Invert B&amp;W</label>
+  <label id='vidLoopWrap' style='margin:0;display:none;'><input type='checkbox' id='mLoop' checked> Loop Video</label>
+  <label id='vidFpsWrap' style='margin:0;display:none;'>FPS:
+    <select id='mFps' style='width:auto;display:inline;padding:3px 6px;'>
+      <option value='5'>5</option>
+      <option value='8'>8</option>
+      <option value='10' selected>10</option>
+      <option value='15'>15</option>
+    </select>
+  </label>
+</div>
+<div style='display:flex;gap:8px;flex-wrap:wrap;'>
+  <button type='button' id='btnSendImg' class='ok' disabled>Send Image to OLED</button>
+  <button type='button' id='btnPlayVid' class='ok' style='display:none;'>Stream Video to OLED</button>
+  <button type='button' id='btnStopVid' class='sec' style='display:none;'>Stop Video</button>
+</div>
+<video id='mVid' playsinline muted style='display:none;'></video>
+<pre id='mediaOut'>Attach an image or video to preview.</pre>
+</div>
+<script>
+(function(){
+  const fileEl=document.getElementById('mediaFile');
+  const prev=document.getElementById('oledPrev');
+  const pctx=prev.getContext('2d');
+  const work=document.createElement('canvas');
+  work.width=128;work.height=64;
+  const wctx=work.getContext('2d',{willReadFrequently:true});
+  const vid=document.getElementById('mVid');
+  const out=document.getElementById('mediaOut');
+  const btnImg=document.getElementById('btnSendImg');
+  const btnPlay=document.getElementById('btnPlayVid');
+  const btnStop=document.getElementById('btnStopVid');
+  const fitEl=document.getElementById('mFit');
+  const dithEl=document.getElementById('mDither');
+  const thrEl=document.getElementById('mThr');
+  const invEl=document.getElementById('mInv');
+  const loopEl=document.getElementById('mLoop');
+  const fpsEl=document.getElementById('mFps');
+  let curImg=null, isVid=false, streaming=false, objUrl=null, lastHex='', sentFrames=0, fpsStart=0;
+
+  function drawSourceToWork(src,sw,sh){
+    wctx.fillStyle='#000';
+    wctx.fillRect(0,0,128,64);
+    const mode=fitEl.value;
+    let dx=0,dy=0,dw=128,dh=64;
+    if(mode==='contain'){
+      const s=Math.min(128/sw,64/sh);
+      dw=sw*s;dh=sh*s;dx=(128-dw)/2;dy=(64-dh)/2;
+    }else if(mode==='cover'){
+      const s=Math.max(128/sw,64/sh);
+      dw=sw*s;dh=sh*s;dx=(128-dw)/2;dy=(64-dh)/2;
+    }
+    wctx.drawImage(src,dx,dy,dw,dh);
+  }
+
+  function convertWorkToOled(){
+    const img=wctx.getImageData(0,0,128,64);
+    const d=img.data;
+    const gray=new Float32Array(128*64);
+    const thr=parseInt(thrEl.value,10);
+    const inv=invEl.checked;
+    const useFs=(dithEl.value==='fs');
+    for(let i=0;i<128*64;i++){
+      const o=i*4;
+      gray[i]=0.299*d[o]+0.587*d[o+1]+0.114*d[o+2];
+    }
+    const buf=new Uint8Array(1024);
+    const pImg=pctx.createImageData(128,64);
+    const pd=pImg.data;
+    for(let y=0;y<64;y++){
+      for(let x=0;x<128;x++){
+        const idx=y*128+x;
+        const old=gray[idx];
+        let on=old>=thr;
+        if(useFs){
+          const newV=on?255:0;
+          const err=old-newV;
+          if(x+1<128) gray[idx+1]+=err*7/16;
+          if(y+1<64){
+            if(x>0) gray[idx+127]+=err*3/16;
+            gray[idx+128]+=err*5/16;
+            if(x+1<128) gray[idx+129]+=err*1/16;
+          }
+        }
+        if(inv) on=!on;
+        if(on){
+          buf[x+(y>>3)*128]|=(1<<(y&7));
+          const po=idx*4;
+          pd[po]=56;pd[po+1]=189;pd[po+2]=248;pd[po+3]=255;
+        }else{
+          const po=idx*4;
+          pd[po]=0;pd[po+1]=0;pd[po+2]=0;pd[po+3]=255;
+        }
+      }
+    }
+    pctx.putImageData(pImg,0,0);
+    let hex='';
+    for(let i=0;i<1024;i++) hex+=buf[i].toString(16).padStart(2,'0');
+    lastHex=hex;
+    return hex;
+  }
+
+  function refreshPreview(){
+    document.getElementById('mThrVal').textContent=thrEl.value;
+    if(curImg && !isVid){
+      drawSourceToWork(curImg,curImg.naturalWidth||curImg.width,curImg.naturalHeight||curImg.height);
+      convertWorkToOled();
+    }else if(isVid && vid.readyState>=2){
+      drawSourceToWork(vid,vid.videoWidth||128,vid.videoHeight||64);
+      convertWorkToOled();
+    }
+  }
+
+  async function pushFrame(hex){
+    const r=await fetch('/api/oled/frame',{method:'POST',headers:{'Content-Type':'text/plain'},body:hex});
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    return r;
+  }
+
+  async function streamLoop(){
+    while(streaming){
+      const t0=performance.now();
+      if(vid.ended){
+        if(loopEl.checked){vid.currentTime=0;await vid.play().catch(()=>{});}
+        else{stopVideo();break;}
+      }
+      if(vid.readyState>=2){
+        drawSourceToWork(vid,vid.videoWidth||128,vid.videoHeight||64);
+        const hex=convertWorkToOled();
+        try{
+          await pushFrame(hex);
+          sentFrames++;
+          const elapsed=(performance.now()-fpsStart)/1000;
+          const afps=elapsed>0.2?(sentFrames/elapsed).toFixed(1):'...';
+          out.textContent='Streaming video to OLED... ('+sentFrames+' frames · '+afps+' FPS)';
+        }catch(err){
+          out.textContent='Stream error: '+err.message;
+          stopVideo();
+          break;
+        }
+      }
+      const targetMs=1000/parseInt(fpsEl.value,10);
+      const wait=Math.max(0,targetMs-(performance.now()-t0));
+      if(wait>1) await new Promise(res=>setTimeout(res,wait));
+    }
+  }
+
+  function stopVideo(){
+    streaming=false;
+    try{vid.pause();}catch(e){}
+    btnPlay.disabled=false;
+    btnStop.disabled=true;
+    if(isVid && sentFrames>0) out.textContent='Video paused ('+sentFrames+' frames sent).';
+  }
+  window.stopOledVideoStream=stopVideo;
+
+  fileEl.onchange=function(){
+    stopVideo();
+    const f=fileEl.files&&fileEl.files[0];
+    if(!f) return;
+    if(objUrl){URL.revokeObjectURL(objUrl);objUrl=null;}
+    objUrl=URL.createObjectURL(f);
+    if(f.type.startsWith('video/')){
+      isVid=true;curImg=null;
+      btnImg.style.display='none';
+      btnPlay.style.display='inline-block';btnPlay.disabled=false;
+      btnStop.style.display='inline-block';btnStop.disabled=true;
+      document.getElementById('vidLoopWrap').style.display='inline';
+      document.getElementById('vidFpsWrap').style.display='inline';
+      vid.src=objUrl;
+      vid.loop=loopEl.checked;
+      vid.onloadeddata=function(){
+        refreshPreview();
+        out.textContent='Video ready ('+vid.videoWidth+'x'+vid.videoHeight+' -> 128x64 B&W). Click Stream Video to OLED.';
+      };
+    }else{
+      isVid=false;
+      btnImg.style.display='inline-block';btnImg.disabled=false;
+      btnPlay.style.display='none';btnStop.style.display='none';
+      document.getElementById('vidLoopWrap').style.display='none';
+      document.getElementById('vidFpsWrap').style.display='none';
+      const im=new Image();
+      im.onload=function(){
+        curImg=im;
+        refreshPreview();
+        out.textContent='Image ready ('+im.naturalWidth+'x'+im.naturalHeight+' -> 128x64 B&W). Click Send Image to OLED.';
+      };
+      im.src=objUrl;
+    }
+  };
+
+  [fitEl,dithEl,thrEl,invEl].forEach(el=>el.addEventListener('input',refreshPreview));
+  loopEl.addEventListener('change',()=>{vid.loop=loopEl.checked;});
+
+  btnImg.onclick=async function(){
+    if(!lastHex) return;
+    out.textContent='Sending 128x64 frame to OLED...';
+    try{
+      await pushFrame(lastHex);
+      out.textContent='Image displayed on OLED!';
+    }catch(err){
+      out.textContent='Send failed: '+err.message;
+    }
+  };
+
+  btnPlay.onclick=async function(){
+    if(!isVid || streaming) return;
+    streaming=true;sentFrames=0;fpsStart=performance.now();
+    btnPlay.disabled=true;btnStop.disabled=false;
+    vid.loop=loopEl.checked;
+    try{await vid.play();}catch(e){}
+    streamLoop();
+  };
+
+  btnStop.onclick=stopVideo;
+})();
+</script>
+)rawliteral";
+
+static void handleOledFrameApi() {
+  if (!ensureAuth()) return;
+  String hex = server.arg("plain");
+  hex.trim();
+  if (hex.length() != 2048) {
+    server.send(400, "text/plain", "Expected 2048 hex chars (1024-byte 128x64 frame)");
+    return;
+  }
+  for (int i = 0; i < 1024; i++) {
+    int hi = hexNibble(hex[i * 2]);
+    int lo = hexNibble(hex[i * 2 + 1]);
+    if (hi < 0 || lo < 0) {
+      server.send(400, "text/plain", "Invalid hex frame data");
+      return;
+    }
+    oledBuf[i] = (uint8_t)((hi << 4) | lo);
+  }
+  if (!oledPresent) initOledDisplay();
+  if (!oledPowerOn) {
+    oledPowerOn = true;
+    oledApplyDisplayFlags();
+  }
+  oledMediaMode = 1;
+  oledFlush();
+  server.send(200, "text/plain", oledPresent ? "OK" : "No SSD1306 detected");
+}
+
 static void handleOledPage() {
   if (!ensureAuth()) return;
   String stBadge = oledPresent
@@ -1463,6 +1744,7 @@ static void handleOledPage() {
        "</div>"
        "</form><pre id='oledOut'>Ready.</pre></div>";
 
+  b += FPSTR(OLED_MEDIA_HTML);
   b += "<div class='card'><b>I2C Wiring (4-Pin SSD1306)</b>"
        "<form method='POST' action='/oled/pins'>"
        "<small>Wire VCC&rarr;3.3V, GND&rarr;GND, SDA&rarr;GPIO" + String(oledSdaPin) + ", SCL&rarr;GPIO" + String(oledSclPin) + ". Change pins below if you wired differently:</small>"
@@ -1474,7 +1756,7 @@ static void handleOledPage() {
        "</form></div>";
 
   b += "<script>"
-       "async function sendOled(params){"
+       "async function sendOled(params){if(window.stopOledVideoStream)window.stopOledVideoStream();"
        "  const out=document.getElementById('oledOut');"
        "  out.textContent='Updating OLED...';"
        "  const r=await fetch('/api/oled',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:params});"
@@ -1544,6 +1826,7 @@ static void setupWebServer() {
   server.on("/firebase", HTTP_POST, handleFirebaseSave);
   server.on("/oled", HTTP_GET, handleOledPage);
   server.on("/api/oled", HTTP_POST, handleOledApi);
+  server.on("/api/oled/frame", HTTP_POST, handleOledFrameApi);
   server.on("/oled/pins", HTTP_POST, handleOledPinsSave);
   server.on("/api/led", HTTP_POST, []() {
     if (!ensureAuth()) return;

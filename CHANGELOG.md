@@ -1,3 +1,8 @@
+## v3.34.0 (ESP32-C3 OLED Picture & Live Video Streaming — `c3_node.ino` v2.5.0 `#12`)
+- **Browser-Side 128×64 B&W Converter (`/oled`)**: Attach any image (JPG/PNG/GIF/WebP) or video (MP4/WebM/MOV) right in the C3 web UI. Converts in-browser to an exact 128×64 1-bit SSD1306 framebuffer with live blue-on-black OLED preview, Fit Mode (`Contain` / `Cover` / `Stretch`), `Floyd-Steinberg` dithering or `Threshold`, brightness slider, and B&W invert.
+- **Live Video Streaming (`POST /api/oled/frame`)**: Streams 128×64 1-bit frames sequentially over local Wi-Fi at selectable 5–15 FPS with loop support and live FPS readout; upgraded `oledFlush()` to 32-byte I2C bursts for faster refresh.
+- **Clean Mode Switching**: Pauses text marquee automatically while displaying an image or video, and resumes text mode immediately when you click **Show on OLED**.
+
 ## v3.33.1 (Keep Chaos Lab Runs Permanently)
 - **Chaos Lab (`/chaosLab/runs`)**: Reverted 7-day auto-pruning — all Chaos Lab runs are now stored permanently in Firebase.
 - **Hardware Events & Data Loss Ledger**: Retains 7-day raw auto-pruning with permanent lifetime insights in `/hwEventsSummary` and `/dataLossSummary`.
