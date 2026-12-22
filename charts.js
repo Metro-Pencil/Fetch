@@ -1022,7 +1022,7 @@
     return grad;
   }
 
-  const userZoomedYMap = new WeakMap();
+  const userZoomedYMap = new Map();
 
   function applyYAxisBounds(chart, pts, outdoorPts, minSpan, clampLo, clampHi){
     if (chart && userZoomedYMap.get(chart)) return;

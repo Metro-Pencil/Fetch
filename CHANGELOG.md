@@ -1,3 +1,6 @@
+## v3.30.2 (Hotfix — `userZoomedYMap` Map vs. WeakMap)
+- **Dashboard (`charts.js`)**: Changed `userZoomedYMap` from `new WeakMap()` to `new Map()` so `userZoomedYMap.clear()` works in `applyRangeSelection()` and `resetView()` (fixing `Fetch failed: userZoomedYMap.clear is not a function`). Firmware files unchanged.
+
 ## v3.30.1 (Final A-to-Z Audit Polish Sweep — Hub #40, Full PWA & Icons)
 - **ESP32 Hub (`room_logger.ino` v3.30.1 `#40`)**: Switched `/espnow-msg` from `HTTP_GET` to `HTTP_POST` (along with the `/espnow` page JS).
 - **Dashboard JS (`analytics.js`, `recovery.js`, `chaos.js`, `charts.js`, `cloud.js`, `deploy.js`)**: Rewired `computeAllSevenMetrics()` to reuse `aggregateDaily()`, replaced hardcoded dark-mode SVG fills with CSS variables, expanded diagnostics export with `dataLossLedger`/`chaosMetrics`/`c3Status`/`dailyBriefHistory`, returned `null` MAE when `nComp === 0` and replaced `#c084fc` with `var(--accent)`, split `userZoomedY` into a per-chart `WeakMap` with `0.02 V` sensitivity on Battery Voltage, skipped `hwEventsOverlayPlugin` on battery charts, refreshed Hero Gauge & Chaos charts on `applyTheme()`, added `c3OtaUrl` to `PROCESS_SPECS`, checked `res.ok` in `cancelQueuedCmd()`, removed `_legacyHubRelayUnused`, and bumped Actions API `per_page=30`.
