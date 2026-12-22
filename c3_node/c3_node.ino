@@ -54,9 +54,9 @@
   };
 #endif
 
-#define C3_FW_VERSION "2.5.6"
-#define C3_FW_BUILD   18
-#define FW_NAME       C3_FW_VERSION "#18"
+#define C3_FW_VERSION "2.5.7"
+#define C3_FW_BUILD   19
+#define FW_NAME       C3_FW_VERSION "#19"
 #define LED_PIN       8         // ESP32-C3 Super Mini onboard blue LED (active LOW)
 #define ESPNOW_MAGIC  0xE5
 #define OTA_CHUNK_MAX 224
@@ -221,6 +221,7 @@ static int     oledScrollX      = 128;
 static unsigned long lastOledFrameMs = 0;
 static uint8_t oledBuf[1024];            // 128 * 64 / 8 framebuffer
 static uint8_t oledMediaMode    = 0;     // 0 = Text/Marquee, 1 = Image / Live Video Frame
+static uint32_t oledStreamToken = 0;     // Active exclusive OLED media stream owner
 
 // Standard 5x7 ASCII font (0x20..0x7E)
 static const uint8_t OLED_FONT5X7[95][5] = {
@@ -689,15 +690,13 @@ static bool connectToSavedWifi() {
       }
       size_t maxTry = openNets.size() > 6 ? 6 : openNets.size();
       for (size_t i = 0; i < maxTry; i++) {
-        Serial.printf("[WiFi] Trying open AP: %s (%d dBm)
-", openNets[i].ssid.c_str(), (int)openNets[i].rssi);
+        Serial.printf("[WiFi] Trying open AP: %s (%d dBm)\n", openNets[i].ssid.c_str(), (int)openNets[i].rssi);
         WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE, INADDR_NONE);
         WiFi.begin(openNets[i].ssid.c_str());
         unsigned long t0 = millis();
         while (WiFi.status() != WL_CONNECTED && millis() - t0 < 7000) delay(100);
         if (WiFi.status() == WL_CONNECTED) {
-          Serial.printf("[WiFi] Connected to open AP: %s (%s)
-", openNets[i].ssid.c_str(), WiFi.localIP().toString().c_str());
+          Serial.printf("[WiFi] Connected to open AP: %s (%s)\n", openNets[i].ssid.c_str(), WiFi.localIP().toString().c_str());
           WiFi.scanDelete();
           return true;
         }
@@ -1802,8 +1801,12 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
   }
 
   let activeFramePromise=null;
-  async function pushFrame(hex){
-    const p=fetch('/api/oled/frame',{method:'POST',headers:{'Content-Type':'text/plain'},body:hex}).then(r=>{
+  let streamSid=0;
+  function newStreamSid(){ return (Math.floor(Math.random()*0x7FFFFFFE)+1); }
+  async function pushFrame(hex, claim){
+    const url='/api/oled/frame?sid='+encodeURIComponent(String(streamSid))+(claim?'&claim=1':'');
+    const p=fetch(url,{method:'POST',headers:{'Content-Type':'text/plain'},body:hex}).then(r=>{
+      if(r.status===409){ const e=new Error('TAKEOVER'); e.takeover=true; throw e; }
       if(!r.ok) throw new Error('HTTP '+r.status);
       return r;
     });
@@ -1812,6 +1815,7 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
   }
 
   async function streamLoop(){
+    let firstFrame=true;
     while(streaming){
       const t0=performance.now();
       if(vid.ended){
@@ -1823,14 +1827,17 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
         const hex=convertWorkToOled();
         if(!streaming) break;
         try{
-          await pushFrame(hex);
+          await pushFrame(hex, firstFrame);
+          firstFrame=false;
           sentFrames++;
           const elapsed=(performance.now()-fpsStart)/1000;
           const afps=elapsed>0.2?(sentFrames/elapsed).toFixed(1):'...';
           out.textContent='Streaming video to OLED... ('+sentFrames+' frames · '+afps+' FPS)';
         }catch(err){
-          out.textContent='Stream error: '+err.message;
           stopVideo();
+          out.textContent=err.takeover
+            ? 'Stopped: another user or Text mode took over the OLED.'
+            : ('Stream error: '+err.message);
           break;
         }
       }
@@ -1894,9 +1901,10 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
 
   btnImg.onclick=async function(){
     if(!lastHex) return;
+    streamSid=newStreamSid();
     out.textContent='Sending '+OLED_W+'x'+OLED_H+' frame to OLED...';
     try{
-      await pushFrame(lastHex);
+      await pushFrame(lastHex, true);
       out.textContent='Image displayed on OLED!';
     }catch(err){
       out.textContent='Send failed: '+err.message;
@@ -1905,6 +1913,7 @@ static const char OLED_MEDIA_HTML[] PROGMEM = R"rawliteral(
 
   btnPlay.onclick=async function(){
     if(!isVid || streaming) return;
+    streamSid=newStreamSid();
     streaming=true;sentFrames=0;fpsStart=performance.now();
     btnPlay.disabled=true;btnStop.disabled=false;
     vid.loop=loopEl.checked;
@@ -1927,6 +1936,14 @@ static void handleOledInfoApi() {
 
 static void handleOledFrameApi() {
   if (!ensureAuth()) return;
+  uint32_t sid = server.hasArg("sid") ? (uint32_t)strtoul(server.arg("sid").c_str(), nullptr, 10) : 0;
+  bool claim = (server.arg("claim") == "1");
+  if (claim && sid != 0) {
+    oledStreamToken = sid;
+  } else if (oledStreamToken != 0 && sid != oledStreamToken) {
+    server.send(409, "text/plain", "OLED stream taken over by another user");
+    return;
+  }
   String hex = server.arg("plain");
   hex.trim();
   if (hex.length() != 2048) {
@@ -2045,6 +2062,7 @@ static void handleOledApi() {
   saveSettings();
   if (!oledPresent) initOledDisplay();
   oledMediaMode = 0;
+  oledStreamToken = (oledStreamToken + 1u) | 1u; // Kick any active remote video streamer cleanly
   lastOledFrameMs = 0;
   oledApplyDisplayFlags();
   oledScrollX = 128;

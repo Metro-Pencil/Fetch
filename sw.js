@@ -7,7 +7,7 @@
 // It NEVER caches live data (*.firebaseio.com, ESP32 device paths, OTA .bin,
 // or app-version.json).
 
-const SHELL_CACHE = 'room-logger-shell-v73';
+const SHELL_CACHE = 'room-logger-shell-v75';
 const RUNTIME_CACHE = 'room-logger-runtime-v2';
 
 const PRECACHE_ASSETS = [
@@ -15,16 +15,16 @@ const PRECACHE_ASSETS = [
   'index.html',
   'manifest.json',
   'bg-backdrop.jpg',
-  'base.css?v=3.35.3',
-  'themes.css?v=3.35.3',
-  'ui.js?v=3.35.3',
-  'data.js?v=3.35.3',
-  'cloud.js?v=3.35.3',
-  'charts.js?v=3.35.3',
-  'analytics.js?v=3.35.3',
-  'recovery.js?v=3.35.3',
-  'deploy.js?v=3.35.3',
-  'chaos.js?v=3.35.3',
+  'base.css?v=3.35.5',
+  'themes.css?v=3.35.5',
+  'ui.js?v=3.35.5',
+  'data.js?v=3.35.5',
+  'cloud.js?v=3.35.5',
+  'charts.js?v=3.35.5',
+  'analytics.js?v=3.35.5',
+  'recovery.js?v=3.35.5',
+  'deploy.js?v=3.35.5',
+  'chaos.js?v=3.35.5',
   'icon-192.png',
   'icon-512.png',
   'icon-maskable-512.png',
