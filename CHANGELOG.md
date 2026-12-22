@@ -1,3 +1,9 @@
+## v3.33.0 (7-Day Auto-Retention + Permanent Lifetime Insights Rollup)
+- **Chaos Lab (`/chaosLab/runs` → `/chaosLab/metrics`)**: Automatically archives and deletes raw chaos runs older than **7 days** after folding their accuracy, error, MAE, and pass counts into `/chaosLab/metrics.archived`. Lifetime accuracy meter reflects 100% of all runs forever.
+- **Hardware Events (`/hwEvents` → `/hwEventsSummary`)**: Automatically rolls up and deletes raw boot/fault events older than **7 days** into `/hwEventsSummary.json` (preserving brownout, watchdog, OTA, DHT22, RTC, panic, and downtime totals) and displays a **Lifetime Archived** banner above the 7-day log.
+- **Data Loss Ledger (`/dataLossLedger` → `/dataLossSummary`)**: Automatically rolls up and deletes records older than **7 days** into `/dataLossSummary.json` (preserving deduplicated lost-time and recovered-point totals), and scopes local gap auditing to the last 7 days so pruned gaps are never re-created.
+- **Firmware untouched**: `room_logger/room_logger.ino` stays at `v3.32.0` (`#41`).
+
 ## v3.32.0 (Voltage-Slope Charge Detection — No D35 Divider Needed)
 - **Firmware (`room_logger.ino` v3.32.0 `#41`)**:
   - Removed the unused `GPIO 35` wall-sense ADC divider (`WALL_ADC_PIN` / `WALL_DIVIDER_RATIO`) that produced a floating `0.28 V` floor when unwired.

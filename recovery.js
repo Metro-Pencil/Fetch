@@ -40,12 +40,74 @@ window.hwEventsList = [];
     return list.sort((a, b) => (Number(b.epoch || 0) - Number(a.epoch || 0)) || (Number(b.uptimeSec || 0) - Number(a.uptimeSec || 0)));
   }
 
+  const LOG_RETENTION_SEC = 7 * 86400;
+  let hwEventsSummary = { totalArchived: 0, faultCount: 0, totalDowntimeSec: 0, byCause: { brownout: 0, watchdog: 0, ota: 0, powerOn: 0, panic: 0, dht22: 0, rtc: 0, other: 0 }, lastPrunedAt: 0 };
+  let dataLossSummary = { archivedRecords: 0, cnt: { dht_failure: 0, low_power: 0, rtc_failure: 0, recovered: 0, lost_forever: 0 }, lostSec: 0, pwrSec: 0, dhtSec: 0, unkSec: 0, recoveredPts: 0, lastPrunedAt: 0 };
+
+  function classifyHwCause(e){
+    const dev = String(e.device || '').toLowerCase();
+    const c = String(e.cause || '').toLowerCase();
+    if (dev === 'dht22' || c.includes('dht')) return 'dht22';
+    if (dev === 'rtc' || c.includes('rtc')) return 'rtc';
+    if (c.includes('brownout')) return 'brownout';
+    if (c.includes('watchdog')) return 'watchdog';
+    if (c.includes('ota') || c.includes('software')) return 'ota';
+    if (c.includes('panic') || c.includes('crash')) return 'panic';
+    if (c.includes('power-on') || c.includes('power on')) return 'powerOn';
+    return 'other';
+  }
+
   async function fetchHwEvents(){
     const host = (typeof getHost === 'function') ? getHost() : '';
     if (!host) return window.hwEventsList;
-    const data = await fetchJsonFast(appendAuthParam('https://' + host + '/hwEvents.json'), 4500);
+    const [data, sumData] = await Promise.all([
+      fetchJsonFast(appendAuthParam('https://' + host + '/hwEvents.json'), 4500),
+      fetchJsonFast(appendAuthParam('https://' + host + '/hwEventsSummary.json'), 4500)
+    ]);
+    if (sumData && typeof sumData === 'object'){
+      hwEventsSummary = Object.assign({ totalArchived: 0, faultCount: 0, totalDowntimeSec: 0, byCause: { brownout: 0, watchdog: 0, ota: 0, powerOn: 0, panic: 0, dht22: 0, rtc: 0, other: 0 }, lastPrunedAt: 0 }, sumData);
+      hwEventsSummary.byCause = Object.assign({ brownout: 0, watchdog: 0, ota: 0, powerOn: 0, panic: 0, dht22: 0, rtc: 0, other: 0 }, sumData.byCause || {});
+    }
     if (data !== null){
-      window.hwEventsList = normalizeHwEvents(data);
+      const all = normalizeHwEvents(data);
+      const cutoffSec = Math.floor(Date.now() / 1000) - LOG_RETENTION_SEC;
+      const keep = [];
+      const expired = [];
+      for (const e of all){
+        const ep = Number(e.epoch || 0);
+        if (ep > 1600000000 && ep < cutoffSec && e._fbKey){
+          expired.push(e);
+        } else {
+          keep.push(e);
+        }
+      }
+      if (expired.length){
+        for (const e of expired){
+          hwEventsSummary.totalArchived = (Number(hwEventsSummary.totalArchived) || 0) + 1;
+          if (e.state === 'down') hwEventsSummary.faultCount = (Number(hwEventsSummary.faultCount) || 0) + 1;
+          hwEventsSummary.totalDowntimeSec = (Number(hwEventsSummary.totalDowntimeSec) || 0) + Math.max(0, Number(e.downtimeSec || 0));
+          const bucket = classifyHwCause(e);
+          hwEventsSummary.byCause[bucket] = (Number(hwEventsSummary.byCause[bucket]) || 0) + 1;
+        }
+        hwEventsSummary.lastPrunedAt = Math.floor(Date.now() / 1000);
+        try {
+          const sRes = await fetch(appendAuthParam('https://' + host + '/hwEventsSummary.json'), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(hwEventsSummary)
+          });
+          if (sRes.ok){
+            const delPatch = {};
+            for (const e of expired) delPatch[e._fbKey] = null;
+            await fetch(appendAuthParam('https://' + host + '/hwEvents.json'), {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(delPatch)
+            }).catch(() => {});
+          }
+        } catch(e){}
+      }
+      window.hwEventsList = keep;
       try { localStorage.setItem(HW_EVENTS_LS, JSON.stringify(window.hwEventsList)); } catch(e) {}
       renderHwEventsCard();
       if (typeof chartTemp !== 'undefined' && chartTemp) chartTemp.update('none');
@@ -58,16 +120,35 @@ window.hwEventsList = [];
     const listEl = document.getElementById('hw-events-list');
     const pillEl = document.getElementById('hw-events-pill');
     const evs = window.hwEventsList || [];
+    const archN = Number(hwEventsSummary && hwEventsSummary.totalArchived) || 0;
     if (pillEl){
-      const faults = evs.filter(e => e.state === 'down').length;
-      pillEl.textContent = faults > 0 ? (faults + ' fault' + (faults === 1 ? '' : 's')) : (evs.length ? 'All healthy' : 'No faults');
+      const faults = evs.filter(e => e.state === 'down').length + (Number(hwEventsSummary && hwEventsSummary.faultCount) || 0);
+      pillEl.textContent = faults > 0
+        ? (faults + ' fault' + (faults === 1 ? '' : 's') + ' · 7d raw')
+        : ((evs.length || archN) ? 'All healthy · 7d raw' : 'No faults');
     }
     if (!listEl) return;
+    let archBanner = '';
+    if (archN > 0){
+      const bc = hwEventsSummary.byCause || {};
+      const parts = [];
+      if (bc.brownout) parts.push('Brownouts: <b>' + bc.brownout + '</b>');
+      if (bc.watchdog) parts.push('Watchdog: <b>' + bc.watchdog + '</b>');
+      if (bc.ota) parts.push('OTA: <b>' + bc.ota + '</b>');
+      if (bc.dht22) parts.push('DHT22: <b>' + bc.dht22 + '</b>');
+      if (bc.rtc) parts.push('RTC: <b>' + bc.rtc + '</b>');
+      if (bc.panic) parts.push('Panic: <b>' + bc.panic + '</b>');
+      archBanner = '<div class="ota-meta" style="margin:0 0 8px;padding:7px 10px;border-radius:8px;background:var(--panel-2);border:1px solid var(--border);">' +
+        '<b>Lifetime Archived (&gt;7d pruned):</b> ' + archN + ' events' +
+        (parts.length ? (' · ' + parts.join(' · ')) : '') +
+        (hwEventsSummary.totalDowntimeSec > 0 ? (' · Down: <b>' + fmtDurShort(hwEventsSummary.totalDowntimeSec) + '</b>') : '') +
+        '</div>';
+    }
     if (!evs.length){
-      listEl.innerHTML = '<div class="ota-meta" style="margin:0;">No DHT22 or RTC failure events recorded yet. Once Firmware Build 15+ runs, every sensor/clock drop and recovery is logged here and marked on the graphs.</div>';
+      listEl.innerHTML = archBanner + '<div class="ota-meta" style="margin:0;">No hardware events in the last 7 days.</div>';
       return;
     }
-    listEl.innerHTML = evs.slice(0, 25).map(e => {
+    listEl.innerHTML = archBanner + evs.slice(0, 25).map(e => {
       const dev = String(e.device || 'hw').toUpperCase();
       const isDown = e.state === 'down';
       const badgeCls = isDown ? 'err' : (dev === 'BOOT' ? 'warn' : 'ok');
@@ -1629,7 +1710,9 @@ window.hwEventsList = [];
       recGroups[bid].end = Math.max(recGroups[bid].end, ep);
       recGroups[bid].count++;
     }
+    const recCutoffSec = Math.floor(Date.now() / 1000) - LOG_RETENTION_SEC;
     for (const [bid, g] of Object.entries(recGroups)){
+      if (g.end < recCutoffSec) continue;
       const key = 'dl_rec_' + bid;
       if (!map[key]) map[key] = {
         _key: key, category: 'recovered', startEpoch: g.start, endEpoch: g.end, durationSec: Math.max(60, g.end - g.start),
@@ -1655,9 +1738,11 @@ window.hwEventsList = [];
       const m = String(k || '').match(/^e_(\d{10})_/);
       return m ? Number(m[1]) : 0;
     };
+    const ledgerCutoffSec = Math.floor(Date.now() / 1000) - LOG_RETENTION_SEC;
     for (let i = 1; i < valid.length; i++){
       const ep1 = Math.round(valid[i - 1].epochMs / 1000);
       const ep2 = Math.round(valid[i].epochMs / 1000);
+      if (ep2 < ledgerCutoffSec) continue; // >7d gaps are archived in /dataLossSummary
       const dt = ep2 - ep1;
       const gapSec = (typeof getGapThresholdMs === 'function') ? Math.round(getGapThresholdMs() / 1000) : 300;
       if (dt > gapSec){
@@ -1765,18 +1850,23 @@ window.hwEventsList = [];
         else unkSpans.push([sEp, eEp]);
       }
     }
-    const lostSec = mergeSpanSec(allLostSpans);
-    const pwrSec = mergeSpanSec(pwrSpans);
-    const dhtSec = mergeSpanSec(dhtSpans);
-    const unkSec = mergeSpanSec(unkSpans);
+    const arch = dataLossSummary || { archivedRecords: 0, cnt: {}, lostSec: 0, pwrSec: 0, dhtSec: 0, unkSec: 0, recoveredPts: 0 };
+    const lostSec = mergeSpanSec(allLostSpans) + (Number(arch.lostSec) || 0);
+    const pwrSec  = mergeSpanSec(pwrSpans) + (Number(arch.pwrSec) || 0);
+    const dhtSec  = mergeSpanSec(dhtSpans) + (Number(arch.dhtSec) || 0);
+    const unkSec  = mergeSpanSec(unkSpans) + (Number(arch.unkSec) || 0);
+    const totalRecPts = recPts + (Number(arch.recoveredPts) || 0);
+    const totalRecCnt = cnt.recovered + (Number(arch.cnt && arch.cnt.recovered) || 0);
+    const totalRtcCnt = cnt.rtc_failure + (Number(arch.cnt && arch.cnt.rtc_failure) || 0);
     const lostPts = Math.round(lostSec / 60);
-    if (pillEl) pillEl.textContent = lossLedgerItems.length + ' records';
-    if (recEl) recEl.textContent = (cnt.rtc_failure + cnt.recovered) > 0 ? 'Offline Proof Active' : 'Permanent';
+    const archRecs = Number(arch.archivedRecords) || 0;
+    if (pillEl) pillEl.textContent = lossLedgerItems.length + ' (7d)' + (archRecs ? (' · ' + archRecs + ' archived') : '');
+    if (recEl) recEl.textContent = '7d Raw · Lifetime Insights';
 
     if (sumEl){
       sumEl.innerHTML =
-        '<div class="rollup-box"><div class="rollup-box-title">Recovered (ESP Recorded)</div><div class="rollup-box-val">' + recPts + ' pts</div><div class="rollup-box-sub">Sessions: <b>' + cnt.recovered + '</b> · RTC Unset: <b>' + cnt.rtc_failure + '</b></div></div>' +
-        '<div class="rollup-box"><div class="rollup-box-title">True Total Lost (Deduplicated)</div><div class="rollup-box-val">' + fmtDurShort(lostSec) + '</div><div class="rollup-box-sub">~' + lostPts + ' pts · Power: <b>' + fmtDurShort(pwrSec) + '</b> · DHT: <b>' + fmtDurShort(dhtSec) + '</b> · Unk: <b>' + fmtDurShort(unkSec) + '</b></div></div>';
+        '<div class="rollup-box"><div class="rollup-box-title">Recovered (Lifetime)</div><div class="rollup-box-val">' + totalRecPts + ' pts</div><div class="rollup-box-sub">Sessions: <b>' + totalRecCnt + '</b> · RTC Unset: <b>' + totalRtcCnt + '</b></div></div>' +
+        '<div class="rollup-box"><div class="rollup-box-title">True Total Lost (Lifetime)</div><div class="rollup-box-val">' + fmtDurShort(lostSec) + '</div><div class="rollup-box-sub">~' + lostPts + ' pts · Power: <b>' + fmtDurShort(pwrSec) + '</b> · DHT: <b>' + fmtDurShort(dhtSec) + '</b> · Unk: <b>' + fmtDurShort(unkSec) + '</b></div></div>';
     }
 
     const filtered = activeLossTab === 'all' ? lossLedgerItems : lossLedgerItems.filter(it => it.category === activeLossTab);
@@ -1850,10 +1940,89 @@ window.hwEventsList = [];
   window.auditAndSaveLossLedger = auditAndSaveLossLedger;
   window.refreshLossLedger = refreshLossLedger;
 
+  async function pruneLossLedgerOlderThan7d(){
+    const host = (typeof getHost === 'function') ? getHost() : '';
+    if (!host) return;
+    try {
+      const [rawLoss, rawSum] = await Promise.all([
+        fetchJsonFast(appendAuthParam('https://' + host + '/dataLossLedger.json'), 4500),
+        fetchJsonFast(appendAuthParam('https://' + host + '/dataLossSummary.json'), 4500)
+      ]);
+      if (rawSum && typeof rawSum === 'object'){
+        dataLossSummary = Object.assign({ archivedRecords: 0, cnt: { dht_failure: 0, low_power: 0, rtc_failure: 0, recovered: 0, lost_forever: 0 }, lostSec: 0, pwrSec: 0, dhtSec: 0, unkSec: 0, recoveredPts: 0, lastPrunedAt: 0 }, rawSum);
+        dataLossSummary.cnt = Object.assign({ dht_failure: 0, low_power: 0, rtc_failure: 0, recovered: 0, lost_forever: 0 }, rawSum.cnt || {});
+      }
+      if (!rawLoss || typeof rawLoss !== 'object') return;
+      const cutoffSec = Math.floor(Date.now() / 1000) - LOG_RETENTION_SEC;
+      const expired = [];
+      for (const [k, it] of Object.entries(rawLoss)){
+        if (!it || typeof it !== 'object') continue;
+        const sEp = Number(it.startEpoch || 0);
+        const eEp = Number(it.endEpoch || 0);
+        const refEp = Math.max(sEp, eEp);
+        if (refEp > 1600000000 && refEp < cutoffSec){
+          expired.push([k, it]);
+        }
+      }
+      if (!expired.length) return;
+
+      const mergeSpan = (spans) => {
+        const clean = spans.filter(([a, b]) => a > 1600000000 && b > a).sort((x, y) => x[0] - y[0]);
+        if (!clean.length) return 0;
+        let total = 0, curS = clean[0][0], curE = clean[0][1];
+        for (let i = 1; i < clean.length; i++){
+          if (clean[i][0] <= curE) curE = Math.max(curE, clean[i][1]);
+          else { total += (curE - curS); curS = clean[i][0]; curE = clean[i][1]; }
+        }
+        return total + (curE - curS);
+      };
+      const allS = [], pwrS = [], dhtS = [], unkS = [];
+      for (const [, it] of expired){
+        const cat = it.category;
+        const causeStr = String(it.cause || '');
+        if (cat === 'rtc_failure' && (causeStr.startsWith('hw-i2c OK') || causeStr.includes('auto-fixed via sw-i2c'))) continue;
+        dataLossSummary.archivedRecords = (Number(dataLossSummary.archivedRecords) || 0) + 1;
+        if (dataLossSummary.cnt[cat] !== undefined) dataLossSummary.cnt[cat]++;
+        if (cat === 'recovered'){ dataLossSummary.recoveredPts = (Number(dataLossSummary.recoveredPts) || 0) + Number(it.pointsAffected || 0); continue; }
+        const sEp = Number(it.startEpoch || 0);
+        const dur = Number(it.durationSec || 0);
+        const eEp = Number(it.endEpoch || 0) > sEp ? Number(it.endEpoch) : (sEp + dur);
+        if (dur > 0 && sEp > 1600000000){
+          if (cat === 'low_power' || cat === 'dht_failure' || cat === 'lost_forever'){
+            allS.push([sEp, eEp]);
+            if (cat === 'low_power') pwrS.push([sEp, eEp]);
+            else if (cat === 'dht_failure') dhtS.push([sEp, eEp]);
+            else unkS.push([sEp, eEp]);
+          }
+        }
+      }
+      dataLossSummary.lostSec = (Number(dataLossSummary.lostSec) || 0) + mergeSpan(allS);
+      dataLossSummary.pwrSec  = (Number(dataLossSummary.pwrSec) || 0)  + mergeSpan(pwrS);
+      dataLossSummary.dhtSec  = (Number(dataLossSummary.dhtSec) || 0)  + mergeSpan(dhtS);
+      dataLossSummary.unkSec  = (Number(dataLossSummary.unkSec) || 0)  + mergeSpan(unkS);
+      dataLossSummary.lastPrunedAt = Math.floor(Date.now() / 1000);
+
+      const sRes = await fetch(appendAuthParam('https://' + host + '/dataLossSummary.json'), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(dataLossSummary)
+      });
+      if (sRes.ok){
+        const delPatch = {};
+        for (const [k] of expired) delPatch[k] = null;
+        await fetch(appendAuthParam('https://' + host + '/dataLossLedger.json'), {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(delPatch)
+        }).catch(() => {});
+      }
+    } catch(e){}
+  }
+
   setTimeout(() => {
-    refreshCloudVault(false).then(() => {
+    pruneLossLedgerOlderThan7d().then(() => refreshCloudVault(false)).then(() => {
       buildLossLedgerFromLocalAndCloud();
-      // Quietly persist any newly discovered loss/recovery records permanently to Firebase
+      // Quietly persist any newly discovered (<7d) loss/recovery records to Firebase
       if (lossLedgerItems.some(it => !it._saved) && typeof getValidSorted === 'function' && getValidSorted().length > 0){
         auditAndSaveLossLedger(false);
       }
