@@ -2,9 +2,7 @@
 // Strictly isolated under /chaosLab/ in Firebase; NEVER modifies real /readings, /hwEvents, or /unindexed.
 (function(){
   const CHAOS_LS = 'rl_chaos_runs_cache_v1';
-  const CHAOS_RETENTION_SEC = 7 * 86400;
   let chaosRuns = [];
-  let chaosArchivedMetrics = { count: 0, accSum: 0, errSum: 0, tempMaeSum: 0, tempMaeN: 0, humMaeSum: 0, humMaeN: 0, passCount: 0, lastPrunedAt: 0 };
   let activeRunId = null;
   let chaosTempChart = null;
   let chaosHumChart = null;
@@ -100,37 +98,27 @@
   }
 
   function computeAggregateAccuracy(){
-    const arch = chaosArchivedMetrics || { count: 0, accSum: 0, errSum: 0, tempMaeSum: 0, tempMaeN: 0, humMaeSum: 0, humMaeN: 0, passCount: 0, lastPrunedAt: 0 };
-    const totalN = (Number(arch.count) || 0) + chaosRuns.length;
-    if (!totalN){
-      return { count: 0, activeCount: 0, archivedCount: 0, avgAcc: null, meanErrSec: 0, tempMae: 0, humMae: 0, passRate: 0, lastAt: 0, archived: arch };
+    if (!chaosRuns.length){
+      return { count: 0, avgAcc: null, meanErrSec: 0, tempMae: 0, humMae: 0, passRate: 0, lastAt: 0 };
     }
-    let sumAcc = Number(arch.accSum) || 0;
-    let sumErr = Number(arch.errSum) || 0;
-    let sumTMae = Number(arch.tempMaeSum) || 0;
-    let nTMae = Number(arch.tempMaeN) || 0;
-    let sumHMae = Number(arch.humMaeSum) || 0;
-    let nHMae = Number(arch.humMaeN) || 0;
-    let pass = Number(arch.passCount) || 0;
+    let sumAcc = 0, sumErr = 0, sumTMae = 0, sumHMae = 0, pass = 0;
     for (const r of chaosRuns){
       const m = computeRunMetrics(r);
       sumAcc += m.actualAcc;
       sumErr += m.meanErrSec;
-      if (m.tempMae !== null && Number.isFinite(m.tempMae)){ sumTMae += m.tempMae; nTMae++; }
-      if (m.humMae !== null && Number.isFinite(m.humMae)){ sumHMae += m.humMae; nHMae++; }
+      sumTMae += m.tempMae;
+      sumHMae += m.humMae;
       if (m.actualAcc >= 90) pass++;
     }
+    const n = chaosRuns.length;
     return {
-      count: totalN,
-      activeCount: chaosRuns.length,
-      archivedCount: Number(arch.count) || 0,
-      avgAcc: Math.round((sumAcc / totalN) * 10) / 10,
-      meanErrSec: Math.round((sumErr / totalN) * 10) / 10,
-      tempMae: nTMae ? Math.round((sumTMae / nTMae) * 100) / 100 : 0,
-      humMae: nHMae ? Math.round((sumHMae / nHMae) * 100) / 100 : 0,
-      passRate: Math.round((pass / totalN) * 100),
-      lastAt: chaosRuns.length ? Number(chaosRuns[0].createdAt || 0) : Number(arch.lastPrunedAt || 0),
-      archived: arch
+      count: n,
+      avgAcc: Math.round((sumAcc / n) * 10) / 10,
+      meanErrSec: Math.round((sumErr / n) * 10) / 10,
+      tempMae: Math.round((sumTMae / n) * 100) / 100,
+      humMae: Math.round((sumHMae / n) * 100) / 100,
+      passRate: Math.round((pass / n) * 100),
+      lastAt: Number(chaosRuns[0].createdAt || 0)
     };
   }
 
@@ -448,72 +436,13 @@
     const host = (typeof getHost === 'function') ? getHost() : '';
     if (!host){ renderAccuracyMeter(); renderSelectedChaosRun(); return; }
     try {
-      const [runsRes, metRes] = await Promise.all([
-        fetch(appendAuthParam('https://' + host + '/chaosLab/runs.json'), { cache: 'no-store' }),
-        fetch(appendAuthParam('https://' + host + '/chaosLab/metrics.json'), { cache: 'no-store' }).catch(() => null)
-      ]);
-      if (metRes && metRes.ok){
-        const mObj = await metRes.json();
-        if (mObj && mObj.archived && typeof mObj.archived === 'object'){
-          chaosArchivedMetrics = Object.assign(
-            { count: 0, accSum: 0, errSum: 0, tempMaeSum: 0, tempMaeN: 0, humMaeSum: 0, humMaeN: 0, passCount: 0, lastPrunedAt: 0 },
-            mObj.archived
-          );
-        }
-      }
-      if (runsRes.ok){
-        const raw = await runsRes.json();
+      const res = await fetch(appendAuthParam('https://' + host + '/chaosLab/runs.json'), { cache: 'no-store' });
+      if (res.ok){
+        const raw = await res.json();
         if (raw && typeof raw === 'object'){
-          const cutoffSec = Math.floor(Date.now() / 1000) - CHAOS_RETENTION_SEC;
-          const active = [];
-          const expiredEntries = [];
-          for (const [k, r] of Object.entries(raw)){
-            if (!r || !r.id || !Array.isArray(r.chunks)) continue;
-            let ep = Number(r.createdAt || 0);
-            if (ep > 1e12) ep = Math.floor(ep / 1000);
-            if (ep > 1600000000 && ep < cutoffSec){
-              expiredEntries.push([k, r]);
-            } else {
-              active.push(r);
-            }
-          }
-          active.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
-          chaosRuns = active;
-
-          // 7-day auto-prune: fold expired runs into permanent /chaosLab/metrics.archived FIRST, then DELETE raw runs
-          if (expiredEntries.length){
-            for (const [, r] of expiredEntries){
-              const m = computeRunMetrics(r);
-              chaosArchivedMetrics.count = (Number(chaosArchivedMetrics.count) || 0) + 1;
-              chaosArchivedMetrics.accSum = (Number(chaosArchivedMetrics.accSum) || 0) + m.actualAcc;
-              chaosArchivedMetrics.errSum = (Number(chaosArchivedMetrics.errSum) || 0) + m.meanErrSec;
-              if (m.tempMae !== null && Number.isFinite(m.tempMae)){
-                chaosArchivedMetrics.tempMaeSum = (Number(chaosArchivedMetrics.tempMaeSum) || 0) + m.tempMae;
-                chaosArchivedMetrics.tempMaeN = (Number(chaosArchivedMetrics.tempMaeN) || 0) + 1;
-              }
-              if (m.humMae !== null && Number.isFinite(m.humMae)){
-                chaosArchivedMetrics.humMaeSum = (Number(chaosArchivedMetrics.humMaeSum) || 0) + m.humMae;
-                chaosArchivedMetrics.humMaeN = (Number(chaosArchivedMetrics.humMaeN) || 0) + 1;
-              }
-              if (m.actualAcc >= 90) chaosArchivedMetrics.passCount = (Number(chaosArchivedMetrics.passCount) || 0) + 1;
-            }
-            chaosArchivedMetrics.lastPrunedAt = Math.floor(Date.now() / 1000);
-            const agg = computeAggregateAccuracy();
-            const mSave = await fetch(appendAuthParam('https://' + host + '/chaosLab/metrics.json'), {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(Object.assign({ updatedAt: Date.now(), cosmeticOnly: true }, agg))
-            });
-            if (mSave.ok){
-              const delPatch = {};
-              for (const [k] of expiredEntries) delPatch[k] = null;
-              await fetch(appendAuthParam('https://' + host + '/chaosLab/runs.json'), {
-                method: 'PATCH',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(delPatch)
-              }).catch(() => {});
-            }
-          }
+          chaosRuns = Object.values(raw)
+            .filter(r => r && r.id && Array.isArray(r.chunks))
+            .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
           try { localStorage.setItem(CHAOS_LS, JSON.stringify(chaosRuns.slice(0, 20))); } catch(e){}
         } else {
           chaosRuns = [];
@@ -521,7 +450,7 @@
       }
       renderAccuracyMeter();
       renderSelectedChaosRun();
-      if (showFeedback && typeof showToast === 'function') showToast('Loaded ' + chaosRuns.length + ' recent Chaos Lab run(s) (+ ' + (chaosArchivedMetrics.count || 0) + ' archived in insights)');
+      if (showFeedback && typeof showToast === 'function') showToast('Loaded ' + chaosRuns.length + ' Chaos Lab run(s)');
     } catch(e){
       if (showFeedback && typeof showToast === 'function') showToast('Chaos Lab fetch failed: ' + e.message);
     }

@@ -1,3 +1,8 @@
+## v3.33.1 (Keep Chaos Lab Runs Permanently)
+- **Chaos Lab (`/chaosLab/runs`)**: Reverted 7-day auto-pruning — all Chaos Lab runs are now stored permanently in Firebase.
+- **Hardware Events & Data Loss Ledger**: Retains 7-day raw auto-pruning with permanent lifetime insights in `/hwEventsSummary` and `/dataLossSummary`.
+- **Firmware untouched**: `room_logger/room_logger.ino` stays at `v3.32.0` (`#41`).
+
 ## v3.33.0 (7-Day Auto-Retention + Permanent Lifetime Insights Rollup)
 - **Chaos Lab (`/chaosLab/runs` → `/chaosLab/metrics`)**: Automatically archives and deletes raw chaos runs older than **7 days** after folding their accuracy, error, MAE, and pass counts into `/chaosLab/metrics.archived`. Lifetime accuracy meter reflects 100% of all runs forever.
 - **Hardware Events (`/hwEvents` → `/hwEventsSummary`)**: Automatically rolls up and deletes raw boot/fault events older than **7 days** into `/hwEventsSummary.json` (preserving brownout, watchdog, OTA, DHT22, RTC, panic, and downtime totals) and displays a **Lifetime Archived** banner above the 7-day log.
