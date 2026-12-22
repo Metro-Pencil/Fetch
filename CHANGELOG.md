@@ -1,3 +1,12 @@
+## v3.32.0 (Voltage-Slope Charge Detection — No D35 Divider Needed)
+- **Firmware (`room_logger.ino` v3.32.0 `#41`)**:
+  - Removed the unused `GPIO 35` wall-sense ADC divider (`WALL_ADC_PIN` / `WALL_DIVIDER_RATIO`) that produced a floating `0.28 V` floor when unwired.
+  - Added an on-device rolling 32-sample battery-voltage (`bv`) linear-regression slope tracker (`mV/hr` over a 5–45 min window) to detect **Charging** (`≥ +12 mV/hr` & `≥ +15 mV`), **Full** (`≥ 4.14 V` holding), **Discharging / On Battery** (`≤ −12 mV/hr` & `≤ −15 mV`), and **Holding / Steady** states automatically.
+  - Reports fixed `5.00 V` (`WALL_NOMINAL_V`) when charging/full and `0.00 V` on battery, plus `slopeMvHr`, `slopeValid`, and `detectMode: "bv-slope"` in `/status.json` (and `bs` slope in `/readings`).
+- **Dashboard (`charts.js`, `index.html`, `sw.js` `shell-v67`)**:
+  - Upgraded `analyzeBatteryTrend()` to measure the general **voltage slope (`bv`, in mV/hr)** instead of percentage (`bp`), so discharge detection keeps working even below `3.30 V` (`0%`).
+  - Replaced the `Wall Input (D35)` tile with **Power Input (5V / Slope)** showing `5.0V` when charging/full, `0.0V` when discharging, or `Hold` when flat, along with live `mV/hr` slope in both the tile and header pill.
+
 ## v3.31.1 (Hotfix — `c3_node.ino` v2.4.1 `#11` Compile Fix)
 - **ESP32-C3 (`c3_node.ino` v2.4.1 `#11`)**: Fixed two undeclared identifier compile errors (`espNowReady` -> `WiFi.setSleep(false)` and `httpOtaMsg` -> `httpOtaError`).
 

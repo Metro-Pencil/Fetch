@@ -173,21 +173,37 @@ const char* WIFI_CONFIG_TMP_FILE = "/wifi_networks.tmp";
 #define RTC_SDA_PIN 21
 #define RTC_SCL_PIN 22
 
-// Battery & 5V wall-adapter ADC1 sense pins (100k + 100k 1:1 voltage dividers + 100nF caps).
-// GPIO 34 and 35 are input-only ADC1 channels so they remain accurate while WiFi is active.
-#define BATT_ADC_PIN        34
-#define WALL_ADC_PIN        35
-#define BATT_DIVIDER_RATIO  2.0f   // 100k + 100k -> V_actual = V_pin * 2.0
-#define WALL_DIVIDER_RATIO  2.0f   // 100k + 100k -> V_actual = V_pin * 2.0
-#define WALL_PRESENT_V      3.50f  // >= 3.50V at 5V rail means USB/wall power is connected
-#define BATT_PACK_MAH       3600   // 3 x 1200 mAh 1S3P Li-ion parallel pack
+// Battery ADC1 sense pin (GPIO 34, 100k + 100k 1:1 voltage divider + 100nF cap).
+// Wall input is a fixed 5V USB rail with no external sense divider; charging vs.
+// discharging is detected automatically from the rolling battery-voltage slope (mV/hr).
+#define BATT_ADC_PIN           34
+#define BATT_DIVIDER_RATIO     2.0f   // 100k + 100k -> V_actual = V_pin * 2.0
+#define WALL_NOMINAL_V         5.00f  // Fixed 5V USB charger input when charging
+#define BATT_PACK_MAH          3600   // 3 x 1200 mAh 1S3P Li-ion parallel pack
+#define BATT_SLOPE_RING_CAP    32
+#define BATT_SLOPE_WINDOW_MS   (45UL * 60UL * 1000UL)
+#define BATT_SLOPE_MIN_SPAN_MS (5UL * 60UL * 1000UL)
+#define BATT_SLOPE_SAMPLE_GAP  (45UL * 1000UL)
+
+struct BattSlopePt {
+  uint32_t ms;
+  float v;
+};
+
+static BattSlopePt battSlopeRing[BATT_SLOPE_RING_CAP];
+static uint8_t battSlopeHead = 0;
+static uint8_t battSlopeCount = 0;
+static uint32_t battSlopeLastMs = 0;
 
 struct PowerSample {
   float battV;
   float battPct;
   float wallV;
+  float slopeMvHr;
+  bool slopeValid;
   bool wallOn;
   bool valid;
+  const char* state;
 };
 
 static float readAdcPinVolts(uint8_t pin, float ratio) {
@@ -228,29 +244,102 @@ static float battVoltsToPct(float v) {
   return 0.0f;
 }
 
+static void recordBattSlopeSample(float v) {
+  uint32_t nowMs = millis();
+  if (battSlopeCount > 0 && (nowMs - battSlopeLastMs) < BATT_SLOPE_SAMPLE_GAP) return;
+  battSlopeRing[battSlopeHead].ms = nowMs;
+  battSlopeRing[battSlopeHead].v  = v;
+  battSlopeHead = (battSlopeHead + 1) % BATT_SLOPE_RING_CAP;
+  if (battSlopeCount < BATT_SLOPE_RING_CAP) battSlopeCount++;
+  battSlopeLastMs = nowMs;
+}
+
+static bool computeBattSlope(float &outSlopeMvHr, float &outDeltaMv) {
+  outSlopeMvHr = 0.0f;
+  outDeltaMv = 0.0f;
+  if (battSlopeCount < 3) return false;
+
+  uint32_t nowMs = millis();
+  BattSlopePt pts[BATT_SLOPE_RING_CAP];
+  int n = 0;
+  uint8_t startIdx = (battSlopeHead + BATT_SLOPE_RING_CAP - battSlopeCount) % BATT_SLOPE_RING_CAP;
+  for (uint8_t i = 0; i < battSlopeCount; i++) {
+    BattSlopePt p = battSlopeRing[(startIdx + i) % BATT_SLOPE_RING_CAP];
+    if ((nowMs - p.ms) <= BATT_SLOPE_WINDOW_MS) {
+      pts[n++] = p;
+    }
+  }
+  if (n < 3) return false;
+
+  uint32_t t0 = pts[0].ms;
+  uint32_t spanMs = pts[n - 1].ms - t0;
+  if (spanMs < BATT_SLOPE_MIN_SPAN_MS) return false;
+
+  int edgeN = (n >= 6) ? 2 : 1;
+  float startAvg = 0.0f, endAvg = 0.0f;
+  for (int i = 0; i < edgeN; i++) {
+    startAvg += pts[i].v;
+    endAvg   += pts[n - 1 - i].v;
+  }
+  startAvg /= (float)edgeN;
+  endAvg   /= (float)edgeN;
+  outDeltaMv = (endAvg - startAvg) * 1000.0f;
+
+  double sx = 0, sy = 0, sxx = 0, sxy = 0;
+  for (int i = 0; i < n; i++) {
+    double x = (double)(pts[i].ms - t0) / 3600000.0; // hours
+    double y = (double)pts[i].v * 1000.0;            // mV
+    sx += x; sy += y; sxx += x * x; sxy += x * y;
+  }
+  double denom = (double)n * sxx - sx * sx;
+  if (denom <= 1e-9) return false;
+  outSlopeMvHr = (float)(((double)n * sxy - sx * sy) / denom);
+  return true;
+}
+
 static PowerSample samplePowerRails() {
   PowerSample s;
-  s.battV   = readAdcPinVolts(BATT_ADC_PIN, BATT_DIVIDER_RATIO);
-  s.wallV   = readAdcPinVolts(WALL_ADC_PIN, WALL_DIVIDER_RATIO);
-  s.wallOn  = (s.wallV >= WALL_PRESENT_V);
-  s.valid   = (s.battV >= 2.00f && s.battV <= 5.50f);
-  s.battPct = s.valid ? battVoltsToPct(s.battV) : 0.0f;
+  s.battV      = readAdcPinVolts(BATT_ADC_PIN, BATT_DIVIDER_RATIO);
+  s.valid      = (s.battV >= 2.00f && s.battV <= 5.50f);
+  s.battPct    = s.valid ? battVoltsToPct(s.battV) : 0.0f;
+  s.slopeMvHr  = 0.0f;
+  s.slopeValid = false;
+  s.wallOn     = false;
+  s.wallV      = 0.0f;
+  s.state      = "unwired";
+
+  if (s.valid) {
+    recordBattSlopeSample(s.battV);
+    float deltaMv = 0.0f;
+    s.slopeValid = computeBattSlope(s.slopeMvHr, deltaMv);
+    if (s.slopeValid && s.slopeMvHr >= 12.0f && deltaMv >= 15.0f) {
+      s.wallOn = true;
+      s.state  = "charging";
+    } else if (s.battV >= 4.14f && (!s.slopeValid || s.slopeMvHr > -12.0f)) {
+      s.wallOn = true;
+      s.state  = "full";
+    } else if (s.slopeValid && s.slopeMvHr <= -12.0f && deltaMv <= -15.0f) {
+      s.wallOn = false;
+      s.state  = "battery";
+    } else {
+      s.wallOn = false;
+      s.state  = "steady";
+    }
+    s.wallV = s.wallOn ? WALL_NOMINAL_V : 0.0f;
+  }
   return s;
 }
 
 static String buildBatteryStatusJson() {
   PowerSample p = samplePowerRails();
-  const char* state = "unwired";
-  if (p.wallOn) {
-    state = (p.valid && p.battV >= 4.16f) ? "full" : "charging";
-  } else if (p.valid) {
-    state = "battery";
-  }
   String j = "{\"v\":" + String(p.battV, 2) +
              ",\"pct\":" + String(p.battPct, 1) +
              ",\"wallV\":" + String(p.wallV, 2) +
              ",\"wallOn\":" + String(p.wallOn ? "true" : "false") +
-             ",\"state\":\"" + String(state) +
+             ",\"slopeMvHr\":" + String(p.slopeMvHr, 1) +
+             ",\"slopeValid\":" + String(p.slopeValid ? "true" : "false") +
+             ",\"detectMode\":\"bv-slope\"" +
+             ",\"state\":\"" + String(p.state) +
              "\",\"packMah\":" + String(BATT_PACK_MAH) +
              ",\"valid\":" + String(p.valid ? "true" : "false") + "}";
   return j;
@@ -2169,8 +2258,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.30.1"
-#define FW_BUILD   40
+#define FW_VERSION "3.32.0"
+#define FW_BUILD   41
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
@@ -5323,6 +5412,9 @@ bool handleReadingCycle() {
   if (pwr.valid) {
     payload += ",\"bv\":" + String(pwr.battV, 2) + ",\"bp\":" + String(pwr.battPct, 1);
   }
+  if (pwr.slopeValid) {
+    payload += ",\"bs\":" + String(pwr.slopeMvHr, 1);
+  }
   payload += ",\"wv\":" + String(pwr.wallV, 2) + ",\"chg\":" + String(pwr.wallOn ? 1 : 0) + "}";
 
   bool uploaded = false;
@@ -7379,7 +7471,6 @@ void setup() {
 
   analogReadResolution(12);
   analogSetPinAttenuation(BATT_ADC_PIN, ADC_11db);
-  analogSetPinAttenuation(WALL_ADC_PIN, ADC_11db);
 
   // Try the RTC before anything else needs time. If it's present and has
   // been set before (not a brand-new, never-powered module -- see

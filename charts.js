@@ -1100,67 +1100,102 @@
   }
 
   function analyzeBatteryTrend(sorted){
-    // Inspect recent battery percentage readings regardless of D35 chg flag so we catch:
-    //  1) Real draining even if D35 is floating/reporting 5V or charger failed ("Not Charging / Error")
-    //  2) Real charging from steady % rise even before the D35 resistor divider is wired up
+    // Measure the general slope of battery voltage (bv, in mV/hr) over a recent
+    // rolling window (~15-60 min). No D35 input resistor divider is required:
+    // input is fixed 5V when plugged in, so rising bv = charging, holding >= 4.14V = full,
+    // falling bv = discharging on battery, flat mid-pack = holding/steady.
     const pts = [];
     for (let i = sorted.length - 1; i >= 0; i--){
       const e = sorted[i];
-      if (typeof e.bp !== 'number' || !Number.isFinite(e.bp)) continue;
+      if (typeof e.bv !== 'number' || !Number.isFinite(e.bv)) continue;
       pts.push(e);
-      if (pts.length >= 4 && (pts[0].epochMs - e.epochMs) >= 45 * 60 * 1000) break;
+      if (pts.length >= 6 && (pts[0].epochMs - e.epochMs) >= 45 * 60 * 1000) break;
       if (pts.length > 1 && (pts[0].epochMs - e.epochMs) > 2 * 3600 * 1000) break;
     }
-    if (pts.length < 3) return { state: 'insufficient', deltaPct: 0, slopePctPerHr: 0, spanMin: 0, sampleCount: pts.length };
+    if (pts.length < 3){
+      return { state: 'insufficient', deltaMv: 0, slopeMvPerHr: 0, deltaPct: 0, slopePctPerHr: 0, spanMin: 0, sampleCount: pts.length };
+    }
     pts.reverse();
     const t0 = pts[0].epochMs;
     const spanMs = pts[pts.length - 1].epochMs - t0;
     const spanMin = spanMs / 60000;
-    if (spanMin < 10) return { state: 'insufficient', deltaPct: 0, slopePctPerHr: 0, spanMin, sampleCount: pts.length };
-
-    // Trim-averaged start & end to ignore single-sample ADC jitter
-    const edgeN = Math.min(2, Math.floor(pts.length / 3) || 1);
-    let startAvg = 0, endAvg = 0;
-    for (let i = 0; i < edgeN; i++){
-      startAvg += pts[i].bp;
-      endAvg += pts[pts.length - 1 - i].bp;
+    if (spanMin < 8){
+      return { state: 'insufficient', deltaMv: 0, slopeMvPerHr: 0, deltaPct: 0, slopePctPerHr: 0, spanMin, sampleCount: pts.length };
     }
-    startAvg /= edgeN;
-    endAvg /= edgeN;
-    const deltaPct = endAvg - startAvg;
 
-    // Linear regression slope (%/hr)
+    // Trim-averaged start & end voltage to ignore single-sample ADC jitter
+    const edgeN = Math.min(2, Math.floor(pts.length / 3) || 1);
+    let startBv = 0, endBv = 0;
+    for (let i = 0; i < edgeN; i++){
+      startBv += pts[i].bv;
+      endBv   += pts[pts.length - 1 - i].bv;
+    }
+    startBv /= edgeN;
+    endBv   /= edgeN;
+    const deltaMv = (endBv - startBv) * 1000;
+
+    // Linear regression slope of voltage (mV/hr)
     let sx = 0, sy = 0, sxx = 0, sxy = 0;
     const n = pts.length;
     for (const p of pts){
       const x = (p.epochMs - t0) / 3600000;
-      const y = p.bp;
+      const y = p.bv * 1000;
       sx += x; sy += y; sxx += x * x; sxy += x * y;
     }
     const denom = n * sxx - sx * sx;
-    const slopePctPerHr = denom > 1e-6 ? ((n * sxy - sx * sy) / denom) : 0;
+    const slopeMvPerHr = denom > 1e-6 ? ((n * sxy - sx * sy) / denom) : 0;
 
-    let state = 'steady';
-    if (deltaPct <= -1.2 && slopePctPerHr <= -0.4){
-      state = 'draining';
-    } else if (deltaPct >= 1.5 && slopePctPerHr >= 0.5){
-      state = 'charging';
+    // Also compute % slope over the same window when bp is present (for ETA)
+    let deltaPct = 0, slopePctPerHr = 0;
+    const bpPts = pts.filter(p => typeof p.bp === 'number' && Number.isFinite(p.bp));
+    if (bpPts.length >= 3){
+      const bEdge = Math.min(2, Math.floor(bpPts.length / 3) || 1);
+      let sBp = 0, eBp = 0;
+      for (let i = 0; i < bEdge; i++){ sBp += bpPts[i].bp; eBp += bpPts[bpPts.length - 1 - i].bp; }
+      deltaPct = (eBp - sBp) / bEdge;
+      let bx = 0, by = 0, bxx = 0, bxy = 0;
+      const bt0 = bpPts[0].epochMs;
+      for (const p of bpPts){
+        const x = (p.epochMs - bt0) / 3600000;
+        const y = p.bp;
+        bx += x; by += y; bxx += x * x; bxy += x * y;
+      }
+      const bDen = bpPts.length * bxx - bx * bx;
+      slopePctPerHr = bDen > 1e-6 ? ((bpPts.length * bxy - bx * by) / bDen) : 0;
     }
-    return { state, deltaPct, slopePctPerHr, spanMin, sampleCount: n };
+
+    const latestBv = pts[pts.length - 1].bv;
+    let state = 'steady';
+    if (deltaMv >= 15 && slopeMvPerHr >= 12){
+      state = 'charging';
+    } else if (latestBv >= 4.14 && slopeMvPerHr > -12){
+      state = 'full';
+    } else if (deltaMv <= -15 && slopeMvPerHr <= -12){
+      state = 'draining';
+    }
+    return { state, deltaMv, slopeMvPerHr, deltaPct, slopePctPerHr, spanMin, sampleCount: n };
   }
 
-  function estimateRemainingHours(sorted, currentPct, wallOn, trend){
-    // 1. If the live trend window already confirms draining (even if D35 says 5V!), use it immediately
-    if (trend && trend.state === 'draining' && trend.slopePctPerHr <= -0.05 && trend.slopePctPerHr >= -50){
-      const drainRate = -trend.slopePctPerHr;
-      const hrs = Math.max(0, currentPct / drainRate);
-      return {
-        hours: hrs,
-        sub: (wallOn ? 'Not charging · ' : 'Measured ') + drainRate.toFixed(2) + '%/hr'
-      };
+  function estimateRemainingHours(sorted, currentPct, currentBv, isCharging, trend){
+    // 1. Live voltage-slope drain rate (preferred)
+    if (trend && trend.state === 'draining'){
+      if (trend.slopePctPerHr <= -0.05 && trend.slopePctPerHr >= -60 && currentPct > 0.5){
+        const drainRate = -trend.slopePctPerHr;
+        return {
+          hours: Math.max(0, currentPct / drainRate),
+          sub: 'Measured ' + drainRate.toFixed(1) + '%/hr (' + trend.slopeMvPerHr.toFixed(0) + ' mV/hr)'
+        };
+      }
+      if (trend.slopeMvPerHr <= -5 && typeof currentBv === 'number' && Number.isFinite(currentBv)){
+        const mvLeft = Math.max(0, (currentBv - 3.30) * 1000);
+        return {
+          hours: mvLeft / (-trend.slopeMvPerHr),
+          sub: 'Measured ' + trend.slopeMvPerHr.toFixed(0) + ' mV/hr'
+        };
+      }
     }
 
-    // 2. Otherwise scan up to 24h of recent unplugged readings for a longer-window drain rate
+    // 2. Longer-window drain rate (up to 24h while not charging)
     const drainPts = [];
     for (let i = sorted.length - 1; i >= 0; i--){
       const e = sorted[i];
@@ -1184,12 +1219,11 @@
         const denom = n * sxx - sx * sx;
         if (denom > 1e-6){
           const slopePctPerHr = (n * sxy - sx * sy) / denom;
-          if (slopePctPerHr <= -0.05 && slopePctPerHr >= -50){
+          if (slopePctPerHr <= -0.05 && slopePctPerHr >= -60){
             const drainRate = -slopePctPerHr;
-            const hrs = Math.max(0, currentPct / drainRate);
             return {
-              hours: hrs,
-              sub: (wallOn ? 'Plugged in · ' : '') + 'Measured ' + drainRate.toFixed(2) + '%/hr'
+              hours: Math.max(0, currentPct / drainRate),
+              sub: (isCharging ? '5V charging · ' : 'Measured ') + drainRate.toFixed(2) + '%/hr'
             };
           }
         }
@@ -1204,7 +1238,7 @@
     const hrs = Math.max(0, fullHours * (currentPct / 100));
     return {
       hours: hrs,
-      sub: (wallOn ? 'Plugged in · ' : '') + '3600 mAh model (' + mode + ')'
+      sub: (isCharging ? '5V charging · ' : '') + '3600 mAh model (' + mode + ')'
     };
   }
 
@@ -1223,22 +1257,31 @@
     let latest = null;
     for (let i = sorted.length - 1; i >= 0; i--){
       const e = sorted[i];
-      if ((typeof e.bv === 'number' && Number.isFinite(e.bv)) || (typeof e.wv === 'number' && Number.isFinite(e.wv))){
+      if (typeof e.bv === 'number' && Number.isFinite(e.bv)){
         latest = e;
         break;
       }
     }
 
-    const useLive = liveBatt && liveBatt.valid && ((typeof lastDeviceOnline !== 'undefined' && lastDeviceOnline) || !latest || (typeof latest.bv !== 'number'));
-    const bv = useLive ? Number(liveBatt.v) : (latest && typeof latest.bv === 'number' ? latest.bv : null);
+    const useLive = liveBatt && liveBatt.valid && ((typeof lastDeviceOnline !== 'undefined' && lastDeviceOnline) || !latest);
+    const bv = useLive ? Number(liveBatt.v) : (latest ? latest.bv : null);
     const bp = useLive ? Number(liveBatt.pct) : (latest && typeof latest.bp === 'number' ? latest.bp : null);
-    const wv = (liveBatt && typeof liveBatt.wallV === 'number' && !latest) ? Number(liveBatt.wallV)
-             : (latest && typeof latest.wv === 'number' ? latest.wv : (liveBatt && typeof liveBatt.wallV === 'number' ? Number(liveBatt.wallV) : null));
-    const wallOn = (latest && typeof latest.chg === 'number') ? (latest.chg === 1)
-                 : Boolean(liveBatt && liveBatt.wallOn);
 
+    // Primary charge/discharge state comes from battery-voltage slope (mV/hr)
     const trend = analyzeBatteryTrend(sorted);
-    const chargeFault = wallOn && trend.state === 'draining' && (bp === null || bp < 98);
+    let slopeMvHr = trend.state !== 'insufficient' ? trend.slopeMvPerHr
+                  : (liveBatt && liveBatt.slopeValid && typeof liveBatt.slopeMvHr === 'number' ? Number(liveBatt.slopeMvHr) : null);
+    let chargeState = trend.state;
+    if (chargeState === 'insufficient' && liveBatt && liveBatt.valid && liveBatt.detectMode === 'bv-slope'){
+      if (liveBatt.state === 'charging') chargeState = 'charging';
+      else if (liveBatt.state === 'full') chargeState = 'full';
+      else if (liveBatt.state === 'battery') chargeState = 'draining';
+      else if (liveBatt.state === 'steady') chargeState = 'steady';
+    }
+    const isCharging = (chargeState === 'charging' || chargeState === 'full');
+    const slopeText = (slopeMvHr !== null && Number.isFinite(slopeMvHr))
+      ? ((slopeMvHr >= 0 ? '+' : '') + slopeMvHr.toFixed(0) + ' mV/hr')
+      : null;
 
     if (bp !== null && Number.isFinite(bp)){
       pctValEl.innerHTML = bp.toFixed(0) + '<span class="unit">%</span>';
@@ -1250,36 +1293,36 @@
 
     if (bv !== null && Number.isFinite(bv)){
       voltValEl.innerHTML = bv.toFixed(2) + '<span class="unit">V</span>';
-      if (voltSubEl) voltSubEl.textContent = '1S3P · 3600 mAh';
+      if (voltSubEl) voltSubEl.textContent = slopeText ? ('1S3P · ' + slopeText) : '1S3P · 3600 mAh';
     } else {
       voltValEl.innerHTML = '—<span class="unit">V</span>';
       if (voltSubEl) voltSubEl.textContent = '1S3P · 3600 mAh';
     }
 
-    if (wv !== null && Number.isFinite(wv)){
-      wallValEl.innerHTML = wv.toFixed(2) + '<span class="unit">V</span>';
-      if (wallSubEl){
-        if (chargeFault){
-          wallSubEl.textContent = 'Not charging · dropped ' + Math.abs(trend.deltaPct).toFixed(1) + '% in ' + Math.round(trend.spanMin) + 'm';
-        } else if (wallOn){
-          wallSubEl.textContent = trend.state === 'charging'
-            ? ('5V detected · +' + trend.slopePctPerHr.toFixed(1) + '%/hr')
-            : '5V detected · monitoring % trend';
-        } else if (trend.state === 'charging'){
-          wallSubEl.textContent = 'D35 unwired · rising +' + trend.slopePctPerHr.toFixed(1) + '%/hr';
-        } else if (trend.state === 'draining'){
-          wallSubEl.textContent = 'Not charging · ' + trend.slopePctPerHr.toFixed(1) + '%/hr';
-        } else {
-          wallSubEl.textContent = 'Unplugged / D35 unwired';
-        }
+    if (wallValEl){
+      if (bv === null){
+        wallValEl.innerHTML = '—<span class="unit">V</span>';
+        if (wallSubEl) wallSubEl.textContent = 'no data yet';
+      } else if (chargeState === 'charging'){
+        wallValEl.innerHTML = '5.0<span class="unit">V</span>';
+        if (wallSubEl) wallSubEl.textContent = 'Charging · ' + (slopeText || 'rising voltage');
+      } else if (chargeState === 'full'){
+        wallValEl.innerHTML = '5.0<span class="unit">V</span>';
+        if (wallSubEl) wallSubEl.textContent = 'Full · holding 5V';
+      } else if (chargeState === 'draining'){
+        wallValEl.innerHTML = '0.0<span class="unit">V</span>';
+        if (wallSubEl) wallSubEl.textContent = 'On battery · ' + (slopeText || 'falling voltage');
+      } else if (chargeState === 'steady'){
+        wallValEl.innerHTML = 'Hold<span class="unit"></span>';
+        if (wallSubEl) wallSubEl.textContent = 'Flat slope' + (slopeText ? (' (' + slopeText + ')') : '') + ' · 5V or idle';
+      } else {
+        wallValEl.innerHTML = '—<span class="unit"></span>';
+        if (wallSubEl) wallSubEl.textContent = 'Gathering voltage slope…';
       }
-    } else {
-      wallValEl.innerHTML = '—<span class="unit">V</span>';
-      if (wallSubEl) wallSubEl.textContent = 'no data yet';
     }
 
     if (bp !== null && Number.isFinite(bp)){
-      const est = estimateRemainingHours(sorted, bp, wallOn && !chargeFault, trend);
+      const est = estimateRemainingHours(sorted, bp, bv, isCharging, trend);
       const fmt = formatHoursRemaining(est.hours);
       etaValEl.innerHTML = fmt.val + '<span class="unit">' + fmt.unit + '</span>';
       if (etaSubEl) etaSubEl.textContent = est.sub;
@@ -1290,21 +1333,20 @@
 
     if (pillEl){
       pillEl.classList.remove('batt-pill-warn', 'batt-pill-ok');
-      if (bv === null && wv === null){
-        pillEl.textContent = 'Awaiting D34/D35';
-      } else if (chargeFault){
-        pillEl.textContent = 'Not Charging / Error';
-        pillEl.classList.add('batt-pill-warn');
-      } else if (wallOn){
-        pillEl.textContent = (bv !== null && bv >= 4.16) ? 'Full (USB 5V)' : 'Charging (USB 5V)';
+      if (bv === null){
+        pillEl.textContent = 'Awaiting D34';
+      } else if (chargeState === 'charging'){
+        pillEl.textContent = 'Charging (5V' + (slopeText ? ' · ' + slopeText : '') + ')';
         pillEl.classList.add('batt-pill-ok');
-      } else if (trend.state === 'charging'){
-        pillEl.textContent = 'Charging (by % trend)';
+      } else if (chargeState === 'full'){
+        pillEl.textContent = 'Full (5V)';
         pillEl.classList.add('batt-pill-ok');
-      } else if (trend.state === 'draining'){
-        pillEl.textContent = 'Not Charging · On Battery';
+      } else if (chargeState === 'draining'){
+        pillEl.textContent = 'On Battery' + (slopeText ? ' · ' + slopeText : '');
+      } else if (chargeState === 'steady'){
+        pillEl.textContent = 'Holding' + (slopeText ? ' · ' + slopeText : '');
       } else {
-        pillEl.textContent = 'On Battery';
+        pillEl.textContent = 'Monitoring D34';
       }
     }
   }
@@ -1327,7 +1369,7 @@
     chartTemp.update('none');
     chartHum.update('none');
 
-    // Battery & Power charts (D34 & D35)
+    // Battery & Power charts (D34 + Voltage Slope)
     if (chartBattPct && chartBattVolt){
       chartBattPct.data.datasets[0].data = battPctPoints;
       chartBattVolt.data.datasets[0].data = battVoltPoints;
@@ -1346,7 +1388,7 @@
     if (battCap){
       battCap.textContent = battPointCount > 0
         ? (battPointCount + ' battery point' + (battPointCount === 1 ? '' : 's') + ' in view · synced with weather graphs')
-        : 'Synced with Time range above · awaiting D34/D35 readings';
+        : 'Synced with Time range above · awaiting D34 readings';
     }
     const liveBatt = (typeof lastFetchedStatus === 'object' && lastFetchedStatus) ? lastFetchedStatus.battery : null;
     updateBatteryKpis(sorted, liveBatt);
