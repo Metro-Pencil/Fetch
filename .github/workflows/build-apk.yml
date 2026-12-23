@@ -44,13 +44,22 @@ jobs:
           ls -lh android_app/app/src/main/assets/www/
 
       - name: Sync app version from app-version.json
+        env:
+          RUN_NUM: ${{ github.run_number }}
         run: |
-          if [ -f app-version.json ]; then
-            VER=$(python3 -c "import json; print(json.load(open('app-version.json')).get('version', '3.35.5'))")
-            echo "Building RoomLogger APK version: $VER"
-            sed -i "s/versionName = ".*"/versionName = "$VER"/" android_app/app/build.gradle.kts
-            sed -i "s/versionCode = [0-9]*/versionCode = ${{ github.run_number }}/" android_app/app/build.gradle.kts
-          fi
+          python3 - << 'PY'
+          import json, os, re
+          from pathlib import Path
+          ver = json.loads(Path("app-version.json").read_text(encoding="utf-8")).get("version", "3.36.1")
+          run_num = int(os.environ.get("RUN_NUM", "1") or "1")
+          gradle_path = Path("android_app/app/build.gradle.kts")
+          txt = gradle_path.read_text(encoding="utf-8")
+          txt = re.sub(r'versionName\s*=\s*"[^"]*"', f'versionName = "{ver}"', txt)
+          txt = re.sub(r'versionCode\s*=\s*\d+', f'versionCode = {run_num}', txt)
+          gradle_path.write_text(txt, encoding="utf-8")
+          print(f"Synced Gradle versionName={ver!r}, versionCode={run_num}")
+          PY
+          grep -n 'versionName\|versionCode' android_app/app/build.gradle.kts
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4

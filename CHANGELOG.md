@@ -1,3 +1,6 @@
+## v3.36.1 (2026-12-23)
+- Fixed `.github/workflows/build-apk.yml` version sync step so `versionName` keeps its quotes in `android_app/app/build.gradle.kts`.
+
 ## v3.36.0 (2026-12-23)
 - Added native Android WebView app project (`android_app/`) with built-in local HTTP server (`http://127.0.0.1:48321`), cleartext LAN HTTP + mixed-content support, file picker, and `Downloads/` export bridge to bypass browser HTTPS blockages.
 - Added `.github/workflows/build-apk.yml` to automatically bundle the dashboard and build/publish `apk/RoomLogger.apk` on GitHub Actions.
