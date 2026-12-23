@@ -1,3 +1,7 @@
+## v3.36.0 (2026-12-23)
+- Added native Android WebView app project (`android_app/`) with built-in local HTTP server (`http://127.0.0.1:48321`), cleartext LAN HTTP + mixed-content support, file picker, and `Downloads/` export bridge to bypass browser HTTPS blockages.
+- Added `.github/workflows/build-apk.yml` to automatically bundle the dashboard and build/publish `apk/RoomLogger.apk` on GitHub Actions.
+
 ## v3.35.0 (Reliable C3 Direct Cloud OTA + OLED Grid Aliasing Fix — `c3_node.ino` v2.5.3 `#15`)
 - **C3 Direct Cloud OTA (`c3_node.ino` & `cloud.js`)**:
   - Added cache-busters (`?_=<ts>`) to `c3_version.json` and `c3_latest.bin` so GitHub's 5-minute CDN cache no longer hides new builds.
