@@ -332,11 +332,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private data class EspThemePalette(
+        val bg: String,
+        val panel: String,
+        val panel2: String,
+        val text: String,
+        val muted: String,
+        val accent: String,
+        val border: String
+    )
+
     private fun buildEspOverlayCss(theme: String): String {
         val (bg, panel, panel2, text, muted, accent, border) = when (theme.lowercase()) {
-            "atelier" -> listOf("#F3EFE9", "#FAF7F2", "#EDE6DC", "#221D18", "#6B6156", "#9E6B43", "rgba(34,29,24,0.12)")
-            "kinetic" -> listOf("#07090D", "#0E1219", "#151B26", "#EBE9E4", "#8B93A1", "#F5A66B", "rgba(255,255,255,0.10)")
-            else -> listOf("#0B0F14", "#121821", "#18212E", "#E6EDF3", "#8B98A8", "#FF8A5B", "rgba(255,255,255,0.10)")
+            "atelier" -> EspThemePalette("#F3EFE9", "#FAF7F2", "#EDE6DC", "#221D18", "#6B6156", "#9E6B43", "rgba(34,29,24,0.12)")
+            "kinetic" -> EspThemePalette("#07090D", "#0E1219", "#151B26", "#EBE9E4", "#8B93A1", "#F5A66B", "rgba(255,255,255,0.10)")
+            else -> EspThemePalette("#0B0F14", "#121821", "#18212E", "#E6EDF3", "#8B98A8", "#FF8A5B", "rgba(255,255,255,0.10)")
         }
         return """
             :root {
