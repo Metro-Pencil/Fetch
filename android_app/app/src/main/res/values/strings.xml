@@ -1,3 +1,9 @@
 <resources>
     <string name="app_name">Room Logger</string>
+    <string name="widget_compact_label">Room Logger · Climate</string>
+    <string name="widget_compact_desc">Live room temperature, humidity, and online status (2×2)</string>
+    <string name="widget_full_label">Room Logger · Full + 24h</string>
+    <string name="widget_full_desc">Live climate, battery, mold risk, and 24-hour sparkline chart (4×2)</string>
+    <string name="widget_slim_label">Room Logger · Slim Bar</string>
+    <string name="widget_slim_desc">Compact single-row bar with temp, humidity, and battery (4×1)</string>
 </resources>

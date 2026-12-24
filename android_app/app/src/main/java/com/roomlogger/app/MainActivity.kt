@@ -613,6 +613,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun syncWidgetConfig(fbHost: String, fbAuth: String, snapshotJson: String) {
+            try {
+                WidgetDataManager.saveFromWeb(ctx.applicationContext, fbHost, fbAuth, snapshotJson)
+            } catch (_: Exception) {
+            }
+        }
+
+        @JavascriptInterface
         fun setTheme(theme: String) {
             val t = theme.trim().lowercase().ifEmpty { "atelier" }
             prefs.edit().putString("theme", t).apply()

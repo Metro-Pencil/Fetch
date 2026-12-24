@@ -202,6 +202,53 @@
     }).join('');
   }
 
+  function syncAndroidWidgets(status){
+    if (!(window.AndroidBridge && typeof window.AndroidBridge.syncWidgetConfig === 'function')) return;
+    try {
+      const host = (typeof getHost === 'function') ? (getHost() || '') : '';
+      let auth = '';
+      try { auth = localStorage.getItem('rl_fb_auth_secret') || ''; } catch(_) {}
+      const dht = status && status.health && status.health.dht ? status.health.dht : null;
+      const batt = status && status.battery ? status.battery : null;
+      const sorted = (typeof getValidSorted === 'function') ? getValidSorted() : [];
+      const lastPt = (Array.isArray(sorted) && sorted.length) ? sorted[sorted.length - 1] : null;
+      const temp = (dht && Number.isFinite(Number(dht.temp))) ? Number(dht.temp)
+        : (lastPt && Number.isFinite(Number(lastPt.temp)) ? Number(lastPt.temp) : null);
+      const hum = (dht && Number.isFinite(Number(dht.hum))) ? Number(dht.hum)
+        : (lastPt && Number.isFinite(Number(lastPt.hum)) ? Number(lastPt.hum) : null);
+      const moldEl = document.getElementById('hero-mold') || document.getElementById('mold-level');
+      const moldTxt = moldEl ? (moldEl.textContent || '').trim() : '';
+      const spark = [];
+      if (Array.isArray(sorted) && sorted.length >= 2) {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const cutoff = nowSec - 86400;
+        const recent = sorted.filter(r => r && Number(r.t) >= cutoff);
+        const src = recent.length >= 2 ? recent : sorted.slice(-48);
+        const step = Math.max(1, Math.floor(src.length / 24));
+        for (let i = 0; i < src.length; i += step) {
+          const r = src[i];
+          if (r && Number.isFinite(Number(r.temp))) {
+            spark.push({ t: Number(r.temp), h: Number.isFinite(Number(r.hum)) ? Number(r.hum) : null });
+          }
+        }
+      }
+      const snap = {
+        temp,
+        hum,
+        feelsLike: temp,
+        moldLevel: moldTxt && moldTxt.length <= 14 ? moldTxt : '',
+        battPct: batt && Number.isFinite(Number(batt.pct)) ? Number(batt.pct) : null,
+        battV: batt && Number.isFinite(Number(batt.v)) ? Number(batt.v) : null,
+        wallOn: !!(batt && batt.wallOn),
+        lastSeen: Number(status && status.lastSeen) || (lastPt ? Number(lastPt.t) : 0),
+        ssid: (status && status.ssid) || '',
+        powerMode: (status && status.powerMode) || 'normal',
+        spark
+      };
+      window.AndroidBridge.syncWidgetConfig(host, auth, JSON.stringify(snap));
+    } catch(_) {}
+  }
+
   function renderStatusUi(){
     const status = lastFetchedStatus;
     if (typeof updateBatteryKpis === 'function' && typeof getValidSorted === 'function'){
@@ -232,6 +279,7 @@
                            2.5 * 60 * 1000;
     const validIp = isSafeHostOrIp(status.ip) && status.ip !== '0.0.0.0';
     const isOnline = validIp && status.internetOk !== false && (ageMs <= offlineWindowMs);
+    syncAndroidWidgets(status);
     const wasOffline = (lastDeviceOnline === false);
     lastDeviceOnline = isOnline;
     if (isOnline && (wasOffline || cmdQueue.some(j => j.stage === 'hold_offline'))){
@@ -1467,7 +1515,7 @@
   document.addEventListener('DOMContentLoaded', initApkLanUi);
 
   function sendCloudCommand(payloadObj, waitingMsg, slotKey, forceNow){
-    // v3.37.2 non-blocking APK Direct LAN fast-path: skip Firebase round-trip when on home Wi-Fi
+    // v3.37.3 non-blocking APK Direct LAN fast-path: skip Firebase round-trip when on home Wi-Fi
     if (!payloadObj || !payloadObj._skipLan){
       const ip = (typeof lastKnownDeviceIp === 'string' && lastKnownDeviceIp) ? lastKnownDeviceIp : '';
       const p = isApkBridge() ? apkGetPrefsSafe() : null;
