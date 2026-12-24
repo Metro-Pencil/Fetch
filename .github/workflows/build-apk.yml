@@ -79,8 +79,20 @@ jobs:
           (res_dir / "values").mkdir(parents=True, exist_ok=True)
           (res_dir / "mipmap-anydpi-v26").mkdir(parents=True, exist_ok=True)
 
-          fg = Image.new("RGBA", (432, 432), (bg_r, bg_g, bg_b, 255))
-          scaled = im.resize((324, 324), Image.LANCZOS)
+          fg = Image.new("RGBA", (432, 432), (0, 0, 0, 0))
+          scaled = im.resize((324, 324), Image.LANCZOS).convert("RGBA")
+          px_data = scaled.getdata()
+          cleaned = []
+          for r, g, b, a in px_data:
+              dist = ((r - bg_r) ** 2 + (g - bg_g) ** 2 + (b - bg_b) ** 2) ** 0.5
+              if dist <= 10.0:
+                  cleaned.append((r, g, b, 0))
+              elif dist < 24.0:
+                  na = int(a * (dist - 10.0) / 14.0)
+                  cleaned.append((r, g, b, na))
+              else:
+                  cleaned.append((r, g, b, a))
+          scaled.putdata(cleaned)
           fg.paste(scaled, (54, 54), scaled)
           fg.save(res_dir / "drawable-nodpi/ic_launcher_foreground.png", format="PNG", optimize=True)
 

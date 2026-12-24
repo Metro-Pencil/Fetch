@@ -247,6 +247,7 @@
     document.getElementById('device-status-row').style.display = '';
     if (!isOnline){
       lastKnownDeviceIp = validIp ? status.ip : '';
+      if (lastKnownDeviceIp && window.AndroidBridge && window.AndroidBridge.setHubHost) { try { window.AndroidBridge.setHubHost(lastKnownDeviceIp); } catch(_){} }
       document.getElementById('device-status').innerHTML =
         '<span class="status-pill err" style="margin-left:0;">OFFLINE</span>' +
         (bestSeenMs
@@ -273,6 +274,7 @@
       fsBadge +
       ' · active ' + escapeHtml(timeAgo(ageMs));
     lastKnownDeviceIp = status.ip;
+    if (lastKnownDeviceIp && window.AndroidBridge && window.AndroidBridge.setHubHost) { try { window.AndroidBridge.setHubHost(lastKnownDeviceIp); } catch(_){} }
     if (window._lastRenderedLinkIp !== status.ip){
       renderDeviceLinks(status.ip);
       window._lastRenderedLinkIp = status.ip;
@@ -1023,8 +1025,7 @@
 
   // ---------- Battery Run & Telemetry UI (v3.9.2 — Separate Battery/WiFi + Start Voltage SOC) ----------
   const PACK_MAH_LS = 'rl_pack_mah';
-  let lastBattTrackOn = false;
-  let lastWifiTrackOn = false;
+
 
   function liionVoltageToPct(v){
     v = Number(v);
@@ -1052,190 +1053,6 @@
     return 2400;
   }
 
-  function savePackMah(){
-    const el = document.getElementById('pack-mah-input');
-    if (!el) return;
-    const v = Math.max(300, Math.min(20000, Number(el.value) || 2400));
-    el.value = v;
-    try { localStorage.setItem(PACK_MAH_LS, String(v)); } catch(e) {}
-    if (lastFetchedStatus) renderTelemetryCard(lastFetchedStatus.telemetry, lastFetchedStatus.powerMode);
-  }
-
-  function fmtDurShort(sec){
-    sec = Math.max(0, Math.floor(Number(sec || 0)));
-    const d = Math.floor(sec / 86400);
-    const h = Math.floor((sec % 86400) / 3600);
-    const m = Math.floor((sec % 3600) / 60);
-    const s = sec % 60;
-    if (d > 0) return d + 'd ' + h + 'h ' + m + 'm';
-    if (h > 0) return h + 'h ' + m + 'm';
-    if (m > 0) return m + 'm ' + s + 's';
-    return s + 's';
-  }
-
-  function renderTelemetryCard(t, activePowerMode){
-    const body = document.getElementById('cloud-telemetry-body');
-    const bPill = document.getElementById('telem-batt-pill');
-    const wPill = document.getElementById('telem-wifi-pill');
-    const bBtn  = document.getElementById('btn-batt-toggle');
-    const wBtn  = document.getElementById('btn-wifi-toggle');
-    const vInp  = document.getElementById('start-volt-input');
-    const vSoc  = document.getElementById('start-volt-soc');
-    const hint  = document.getElementById('pack-usable-hint');
-    const inp   = document.getElementById('pack-mah-input');
-
-    const packMah = getPackMah();
-    if (inp && document.activeElement !== inp) inp.value = packMah;
-    const fullUsable5vMah = Math.round(packMah * (3.7 / 5.12) * 0.83);
-    if (hint) hint.textContent = '~' + fullUsable5vMah + ' mAh usable @ 5.12V';
-    if (!body) return;
-
-    if (!t){
-      if (bPill){ bPill.textContent = 'Update FW'; bPill.className = 'status-pill warn'; }
-      if (wPill){ wPill.textContent = 'Update FW'; wPill.className = 'status-pill warn'; }
-      body.innerHTML = '<div class="ota-meta">Flash v3.9.2 firmware to enable separate Battery/WiFi tracking &amp; manual start voltage.</div>';
-      return;
-    }
-
-    lastBattTrackOn = (t.battEnabled !== undefined) ? !!t.battEnabled : !!t.enabled;
-    lastWifiTrackOn = (t.wifiEnabled !== undefined) ? !!t.wifiEnabled : !!t.enabled;
-
-    if (bPill){
-      bPill.textContent = lastBattTrackOn ? 'Batt ON' : 'Batt Off';
-      bPill.className = 'status-pill ' + (lastBattTrackOn ? 'ok' : 'warn');
-    }
-    if (wPill){
-      wPill.textContent = lastWifiTrackOn ? 'WiFi ON' : 'WiFi Off';
-      wPill.className = 'status-pill ' + (lastWifiTrackOn ? 'ok' : 'warn');
-    }
-    if (bBtn) bBtn.textContent = lastBattTrackOn ? 'Pause Battery' : 'Start Battery';
-    if (wBtn) wBtn.textContent = lastWifiTrackOn ? 'Pause WiFi' : 'Start WiFi';
-
-    const startV = Number(t.startVolts || 0);
-    if (vInp && document.activeElement !== vInp && startV > 0){
-      vInp.value = startV.toFixed(2);
-    }
-    const startPct = startV > 0 ? liionVoltageToPct(startV) : 100;
-    if (vSoc){
-      vSoc.textContent = startV > 0 ? ('Start: ' + startV.toFixed(2) + 'V (~' + startPct + '%)') : 'Not set (assumes 4.20V / 100%)';
-    }
-
-    const startUsableMah = fullUsable5vMah * (startPct / 100);
-    const MA = { normal: 130, low: 72, medium: 57, high: 38 };
-    const modeTotalSec = (t.normalSec || 0) + (t.lowSec || 0) + (t.mediumSec || 0) + (t.highSec || 0);
-    const usedMah =
-      ((t.normalSec || 0) / 3600) * MA.normal +
-      ((t.lowSec    || 0) / 3600) * MA.low +
-      ((t.mediumSec || 0) / 3600) * MA.medium +
-      ((t.highSec   || 0) / 3600) * MA.high;
-    const remMah = Math.max(0, startUsableMah - usedMah);
-    const pctLeft = Math.max(0, Math.min(100, Math.round((remMah / Math.max(1, fullUsable5vMah)) * 100)));
-    const avgMa = (modeTotalSec > 0) ? (usedMah / (modeTotalSec / 3600)) : 0;
-    const curMode = String(activePowerMode || 'normal').toLowerCase();
-    const curDraw = MA[curMode] || MA.normal;
-    const remHours = remMah / curDraw;
-
-    const wifiTotal = (t.wifiConnSec || 0) + (t.wifiDiscSec || 0);
-    const wifiPct = wifiTotal > 0 ? Math.max(0, Math.min(100, Math.round(((t.wifiConnSec || 0) / wifiTotal) * 100))) : null;
-    const wifiBarScale = wifiPct !== null ? (wifiPct / 100) : 0;
-    const avgConnStr = t.avgWifiConnMs ? ((t.avgWifiConnMs / 1000).toFixed(1) + 's') : '—';
-
-    let resetRowsHtml = '';
-    if (t.resetLog){
-      const items = String(t.resetLog).split('|').filter(Boolean);
-      resetRowsHtml = '<div class="telem-reset-list">' + items.map(entry => {
-        const parts = entry.split('@');
-        const reason = parts[0] || 'Unknown';
-        const ep = Number(parts[1] || 0);
-        const when = ep > 1600000000 ? formatFull(ep * 1000, true) : 'pre-NTP';
-        return '<div class="telem-reset-item"><span>' + escapeHtml(reason) + '</span><span>' + escapeHtml(when) + '</span></div>';
-      }).join('') + '</div>';
-    }
-
-    // Preserve user-expanded state & reset log <details> open state across live updates
-    const prevBattOpen = !!body.querySelector('[data-telem-block="batt"].is-expanded');
-    const prevWifiOpen = !!body.querySelector('[data-telem-block="wifi"].is-expanded');
-    const prevResetOpen = !!body.querySelector('details[data-telem-reset][open]');
-
-    body.innerHTML =
-      '<div class="storage-block expandable-inner' + (prevBattOpen ? ' is-expanded' : '') + '" data-telem-block="batt" onclick="event.stopPropagation(); toggleInnerDetail(event, this)">' +
-        '<div class="storage-row-head"><span>Estimated Battery Remaining</span>' +
-        '<span class="storage-row-val">' + pctLeft + '% · ~' + remHours.toFixed(1) + 'h left (' + escapeHtml(curMode) + ')</span></div>' +
-        '<div class="storage-track"><div class="storage-fill ram" style="transform:scaleX(' + (pctLeft / 100).toFixed(3) + ')"></div></div>' +
-        '<div class="inner-detail-drawer"><div class="inner-detail-content">' +
-          '<div class="storage-sub-grid">' +
-            '<div class="storage-mini"><div class="storage-mini-label">Start → Est. Now</div><div class="storage-mini-val">' + (startV > 0 ? (startV.toFixed(2) + 'V (' + startPct + '%)') : '100%') + ' → ' + pctLeft + '%</div></div>' +
-            '<div class="storage-mini"><div class="storage-mini-label">Tracked Run Uptime</div><div class="storage-mini-val">' + fmtDurShort(t.sessionUptimeSec) + '</div></div>' +
-            '<div class="storage-mini"><div class="storage-mini-label">Current Boot Uptime</div><div class="storage-mini-val">' + fmtDurShort(t.bootUptimeSec) + '</div></div>' +
-            '<div class="storage-mini"><div class="storage-mini-label">Est. Used / Avg Draw</div><div class="storage-mini-val">' + Math.round(usedMah) + ' mAh · ' + (avgMa ? Math.round(avgMa) + ' mA' : '—') + '</div></div>' +
-            '<div class="storage-mini"><div class="storage-mini-label">Normal / Low</div><div class="storage-mini-val">' + fmtDurShort(t.normalSec) + ' / ' + fmtDurShort(t.lowSec) + '</div></div>' +
-            '<div class="storage-mini"><div class="storage-mini-label">Medium / High</div><div class="storage-mini-val">' + fmtDurShort(t.mediumSec) + ' / ' + fmtDurShort(t.highSec) + '</div></div>' +
-            '<div class="storage-mini span-full"><div class="storage-mini-label">Boots / Crashes</div><div class="storage-mini-val">' + (Number(t.bootCount) || 0) + ' / ' + (Number(t.crashCount) || 0) + ' (' + escapeHtml(t.lastReset || '—') + ')</div></div>' +
-          '</div>' +
-          (resetRowsHtml ? ('<details class="ota-details" data-telem-reset' + (prevResetOpen ? ' open' : '') + ' style="margin-top:10px;padding-top:8px;" onclick="event.stopPropagation()"><summary>Recent Reset &amp; Crash Log</summary>' + resetRowsHtml + '</details>') : '') +
-        '</div></div>' +
-      '</div>' +
-      '<div class="storage-block expandable-inner' + (prevWifiOpen ? ' is-expanded' : '') + '" data-telem-block="wifi" onclick="event.stopPropagation(); toggleInnerDetail(event, this)">' +
-        '<div class="storage-row-head"><span>WiFi Connection Telemetry</span>' +
-        '<span class="storage-row-val">' + (wifiPct !== null ? ('Up ' + wifiPct + '%') : 'No data') + ' · avg join ' + avgConnStr + '</span></div>' +
-        '<div class="storage-track"><div class="storage-fill fs" style="transform:scaleX(' + wifiBarScale.toFixed(3) + ')"></div></div>' +
-        '<div class="inner-detail-drawer"><div class="inner-detail-content">' +
-          '<div class="storage-sub-grid">' +
-            '<div class="storage-mini"><div class="storage-mini-label">WiFi Connected</div><div class="storage-mini-val">' + fmtDurShort(t.wifiConnSec) + '</div></div>' +
-            '<div class="storage-mini"><div class="storage-mini-label">WiFi Disconnected</div><div class="storage-mini-val">' + fmtDurShort(t.wifiDiscSec) + '</div></div>' +
-            '<div class="storage-mini"><div class="storage-mini-label">Total Joins</div><div class="storage-mini-val">' + (Number(t.wifiReconnects) || 0) + '</div></div>' +
-            '<div class="storage-mini"><div class="storage-mini-label">Avg Join Speed</div><div class="storage-mini-val">' + avgConnStr + '</div></div>' +
-          '</div>' +
-        '</div></div>' +
-      '</div>';
-  }
-
-  function parseValidatedStartVoltage(required){
-    const vStr = (document.getElementById('start-volt-input')?.value || '').trim();
-    if (!vStr) return required ? null : '';
-    const v = Number(vStr);
-    if (!Number.isFinite(v) || v < 2.5 || v > 4.5){
-      showToast('Voltage must be between 2.50 and 4.50 V');
-      return null;
-    }
-    return v.toFixed(2);
-  }
-
-  function cloudToggleBatteryTrack(){
-    const nextEn = !lastBattTrackOn;
-    const payload = { action: 'setBatteryTrack', enabled: nextEn ? '1' : '0' };
-    if (nextEn){
-      const v = parseValidatedStartVoltage(false);
-      if (v === null) return;
-      if (v) payload.startVolts = v;
-    }
-    sendCloudCommand(payload, nextEn ? 'Starting battery run tracking…' : 'Pausing battery run tracking…', 'telemetry-control');
-  }
-
-  function cloudSaveStartVoltage(){
-    const v = parseValidatedStartVoltage(true);
-    if (!v) return;
-    sendCloudCommand({ action: 'setStartVoltage', startVolts: v }, 'Saving start voltage (' + v + 'V)…', 'telemetry-control');
-  }
-
-  function cloudResetBatteryTrack(){
-    if (!confirm('Reset battery uptime, power-mode time, and boot/crash counters to 0?')) return;
-    const v = parseValidatedStartVoltage(false);
-    if (v === null) return;
-    const payload = { action: 'resetBatteryTrack' };
-    if (v) payload.startVolts = v;
-    sendCloudCommand(payload, 'Resetting battery run counters…', 'telemetry-control');
-  }
-
-  function cloudToggleWifiTrack(){
-    const nextEn = !lastWifiTrackOn;
-    sendCloudCommand({ action: 'setWifiTrack', enabled: nextEn ? '1' : '0' }, nextEn ? 'Starting WiFi duration tracking…' : 'Pausing WiFi duration tracking…', 'telemetry-control');
-  }
-
-  function cloudResetWifiTrack(){
-    if (!confirm('Reset WiFi connected/disconnected durations and join stats to 0?')) return;
-    sendCloudCommand({ action: 'resetWifiTrack' }, 'Resetting WiFi tracking counters…', 'telemetry-control');
-  }
 
   function renderStorageCard(st){
     const body = document.getElementById('cloud-storage-body');
@@ -1426,7 +1243,6 @@
       otaStEl.innerHTML = 'ESP32 OTA status: <b>' + escapeHtml(status.ota.state || 'idle') + '</b> — ' + escapeHtml(status.ota.msg);
     }
 
-    renderTelemetryCard(status && status.telemetry, status && status.powerMode);
     renderStorageCard(status && status.storage);
     if (typeof syncCloudQueueStatus === 'function') syncCloudQueueStatus(status);
     if (typeof renderFirmwareSyncState === 'function') renderFirmwareSyncState();
@@ -1527,11 +1343,22 @@
     const p = document.getElementById('apk-esp-pass')?.value || '';
     const d = !!document.getElementById('apk-lan-direct')?.checked;
     window.AndroidBridge.saveEspPrefs(u, p, d);
+    if (lastKnownDeviceIp && window.AndroidBridge.setHubHost) {
+      try { window.AndroidBridge.setHubHost(lastKnownDeviceIp); } catch(_){}
+    }
     const pEl = document.getElementById('apk-esp-pass');
     if (pEl){ pEl.value = ''; if (p) pEl.placeholder = 'Saved on device (enter to change)'; }
     const pill = document.getElementById('apk-lan-pill');
     if (pill) pill.textContent = d ? 'Direct LAN On' : 'Firebase Mode';
     showToast('APK auto-login & LAN settings saved');
+  }
+
+  function apkClearEspPass(){
+    if (!isApkBridge() || !window.AndroidBridge.clearEspPass) return;
+    window.AndroidBridge.clearEspPass();
+    const pEl = document.getElementById('apk-esp-pass');
+    if (pEl){ pEl.value = ''; pEl.placeholder = 'Enter ESP32 password to save'; }
+    showToast('Saved ESP32 passwords cleared from device');
   }
 
   function apkOpenEsp(path){
@@ -1574,47 +1401,94 @@
         return { url: 'http://' + ip + '/wifi/preferred', method: 'POST', body: enc('ssid', payloadObj.ssid || '') };
       case 'setOpenFallback':
         return { url: 'http://' + ip + '/wifi/open-fallback', method: 'POST', body: enc('enabled', payloadObj.enabled ? '1' : '0') };
-      case 'otaUrl':
-        return { url: 'http://' + ip + '/update-url', method: 'POST', body: enc('url', payloadObj.url || '') };
+      case 'setAdminCredentials':
+        return { url: 'http://' + ip + '/credentials', method: 'POST', body: enc('user', payloadObj.user || '') + '&' + enc('pass', payloadObj.pass || '') };
+      case 'setFirebaseConfig': {
+        const parts = [enc('host', payloadObj.host || '')];
+        if (payloadObj.clearAuth) parts.push(enc('clear_auth', '1'));
+        else if (payloadObj.auth) parts.push(enc('auth', payloadObj.auth));
+        return { url: 'http://' + ip + '/firebase', method: 'POST', body: parts.join('&') };
+      }
+      case 'formatFs':
+        return { url: 'http://' + ip + '/filesystem/format', method: 'POST', body: '' };
+      // Note: otaUrl intentionally routes through Firebase so long 20-45s OTA flashes
+      // never hit an HTTP read timeout and double-queue a duplicate flash.
       default:
         return null;
     }
   }
 
-  function tryDirectLanCommand(payloadObj){
-    if (!isApkBridge()) return null;
+  const _pendingLanRequests = new Map();
+  let _lanReqSeq = 0;
+  window.__androidLanResolve = function(reqId, jsonStr){
+    const entry = _pendingLanRequests.get(reqId);
+    if (!entry) return;
+    _pendingLanRequests.delete(reqId);
+    clearTimeout(entry.timer);
+    try { entry.resolve(JSON.parse(jsonStr || '{}')); }
+    catch(_){ entry.resolve(null); }
+  };
+
+  function tryDirectLanCommandAsync(payloadObj){
+    if (!isApkBridge()) return Promise.resolve(null);
     const p = apkGetPrefsSafe();
-    if (!p || p.lanDirect === false) return null;
+    if (!p || p.lanDirect === false) return Promise.resolve(null);
     const ip = (typeof lastKnownDeviceIp === 'string' && lastKnownDeviceIp) ? lastKnownDeviceIp : '';
     const call = buildDirectLanCall(payloadObj, ip);
-    if (!call) return null;
+    if (!call) return Promise.resolve(null);
+
+    if (typeof window.AndroidBridge.lanRequestAsync === 'function'){
+      return new Promise((resolve) => {
+        const reqId = 'lan_' + Date.now() + '_' + (++_lanReqSeq);
+        const timer = setTimeout(() => {
+          if (_pendingLanRequests.has(reqId)){
+            _pendingLanRequests.delete(reqId);
+            resolve({ ok: false, status: 0, error: 'Direct LAN timed out' });
+          }
+        }, 8500);
+        _pendingLanRequests.set(reqId, { resolve, timer });
+        try {
+          window.AndroidBridge.lanRequestAsync(reqId, call.url, call.method, call.body);
+        } catch(_){
+          _pendingLanRequests.delete(reqId);
+          clearTimeout(timer);
+          resolve(null);
+        }
+      });
+    }
     try {
       const raw = window.AndroidBridge.lanRequest(call.url, call.method, call.body);
-      const res = JSON.parse(raw || '{}');
-      return res;
+      return Promise.resolve(JSON.parse(raw || '{}'));
     } catch(_){
-      return null;
+      return Promise.resolve(null);
     }
   }
 
   document.addEventListener('DOMContentLoaded', initApkLanUi);
 
   function sendCloudCommand(payloadObj, waitingMsg, slotKey, forceNow){
-    // v3.37.0 APK Direct LAN fast-path: skip Firebase round-trip when on home Wi-Fi
+    // v3.37.2 non-blocking APK Direct LAN fast-path: skip Firebase round-trip when on home Wi-Fi
     if (!payloadObj || !payloadObj._skipLan){
-      const lanRes = tryDirectLanCommand(payloadObj);
-      if (lanRes && lanRes.ok){
-        const ms = lanRes.ms || 0;
-        const msg = 'Direct LAN applied (' + ms + ' ms)' + (lanRes.body ? (': ' + lanRes.body.slice(0, 80)) : '');
-        setCloudCmdStatus(msg, 'ok');
-        showToast('⚡ Direct LAN (' + ms + ' ms)');
-        setTimeout(() => { try { fetchStatus(); } catch(_){} }, 600);
-        return true;
-      }
-      if (lanRes && lanRes.status === 401){
-        setCloudCmdStatus('ESP32 rejected APK login — update username/password in APK Direct LAN card.', 'err');
-        showToast('ESP32 login rejected — check APK Settings');
-        return false;
+      const ip = (typeof lastKnownDeviceIp === 'string' && lastKnownDeviceIp) ? lastKnownDeviceIp : '';
+      const p = isApkBridge() ? apkGetPrefsSafe() : null;
+      if (p && p.lanDirect !== false && buildDirectLanCall(payloadObj, ip)){
+        setCloudCmdStatus('Trying Direct LAN…', 'warn');
+        return tryDirectLanCommandAsync(payloadObj).then((lanRes) => {
+          if (lanRes && lanRes.ok){
+            const ms = lanRes.ms || 0;
+            const msg = 'Direct LAN applied (' + ms + ' ms)' + (lanRes.body ? (': ' + lanRes.body.slice(0, 80)) : '');
+            setCloudCmdStatus(msg, 'ok');
+            showToast('⚡ Direct LAN (' + ms + ' ms)');
+            setTimeout(() => { try { fetchStatus(); } catch(_){} }, 600);
+            return true;
+          }
+          if (lanRes && lanRes.status === 401){
+            setCloudCmdStatus('ESP32 rejected APK login — update username/password in APK Direct LAN card.', 'err');
+            showToast('ESP32 login rejected — check APK Settings');
+            return false;
+          }
+          return sendCloudCommand(Object.assign({}, payloadObj, { _skipLan: true }), waitingMsg, slotKey, forceNow);
+        });
       }
     }
     const inferredSlot = slotKey || (

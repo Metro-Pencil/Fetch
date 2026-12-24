@@ -7840,7 +7840,7 @@ void setup() {
     String msg;
     switch (target) {
       case POWER_NORMAL:
-        msg = "Switched to Normal (Off) -- 240 MHz, WiFi modem sleep off, 60 s sensor reads.";
+        msg = "Switched to Normal (Off) -- 160 MHz, WiFi modem sleep off, 60 s sensor reads.";
         break;
       case POWER_LOW:
         msg = "Switched to Low Power Saving -- 80 MHz, WiFi min modem sleep, 15 dBm TX, 2 min reads.";
@@ -7932,6 +7932,9 @@ void setup() {
 
   server.on("/update-url", HTTP_POST, []() {
     if (!requireAdminAuth()) return;
+    if (otaInProgress) {
+      return server.send(409, "text/plain", "OTA already in progress.");
+    }
     if (!server.hasArg("url")) {
       return server.send(400, "text/plain", "Missing 'url' field.");
     }

@@ -27,12 +27,14 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
@@ -41,6 +43,7 @@ class MainActivity : AppCompatActivity() {
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var homeUrl: String = ""
     private val authAttempts = ConcurrentHashMap<String, Int>()
+    private val lanExecutor = Executors.newCachedThreadPool()
 
     private val prefs by lazy {
         getSharedPreferences("room_logger_apk", Context.MODE_PRIVATE)
@@ -131,8 +134,7 @@ class MainActivity : AppCompatActivity() {
                     handler?.cancel()
                     return
                 }
-                val user = prefs.getString("espUser", "").orEmpty()
-                val pass = prefs.getString("espPass", "").orEmpty()
+                val (user, pass) = getCredsForHost(h)
                 if (user.isEmpty() && pass.isEmpty()) {
                     handler.cancel()
                     runOnUiThread {
@@ -313,13 +315,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        lanExecutor.shutdownNow()
         webView.destroy()
         assetServer?.stop()
         super.onDestroy()
     }
 
     private fun applyNativeThemeColors(theme: String) {
-        val bgHex = when (theme.lowercase()) {
+        val normalized = theme.lowercase()
+        val isLight = normalized == "atelier"
+        val bgHex = when (normalized) {
             "atelier" -> "#F3EFE9"
             "kinetic" -> "#07090D"
             else -> "#0B0F14"
@@ -327,8 +332,13 @@ class MainActivity : AppCompatActivity() {
         val colorInt = Color.parseColor(bgHex)
         runOnUiThread {
             webView.setBackgroundColor(colorInt)
+            @Suppress("DEPRECATION")
             window.statusBarColor = colorInt
+            @Suppress("DEPRECATION")
             window.navigationBarColor = colorInt
+            val controller = WindowInsetsControllerCompat(window, window.decorView)
+            controller.isAppearanceLightStatusBars = isLight
+            controller.isAppearanceLightNavigationBars = isLight
         }
     }
 
@@ -339,19 +349,21 @@ class MainActivity : AppCompatActivity() {
         val text: String,
         val muted: String,
         val accent: String,
+        val btnText: String,
         val border: String
     )
 
     private fun buildEspOverlayCss(theme: String): String {
-        val (bg, panel, panel2, text, muted, accent, border) = when (theme.lowercase()) {
-            "atelier" -> EspThemePalette("#F3EFE9", "#FAF7F2", "#EDE6DC", "#221D18", "#6B6156", "#9E6B43", "rgba(34,29,24,0.12)")
-            "kinetic" -> EspThemePalette("#07090D", "#0E1219", "#151B26", "#EBE9E4", "#8B93A1", "#F5A66B", "rgba(255,255,255,0.10)")
-            else -> EspThemePalette("#0B0F14", "#121821", "#18212E", "#E6EDF3", "#8B98A8", "#FF8A5B", "rgba(255,255,255,0.10)")
+        val (bg, panel, panel2, text, muted, accent, btnText, border) = when (theme.lowercase()) {
+            "atelier" -> EspThemePalette("#F3EFE9", "#FAF7F2", "#EDE6DC", "#221D18", "#6B6156", "#9E6B43", "#FFFFFF", "rgba(34,29,24,0.12)")
+            "kinetic" -> EspThemePalette("#07090D", "#0E1219", "#151B26", "#EBE9E4", "#8B93A1", "#F5A66B", "#0B0F14", "rgba(255,255,255,0.10)")
+            else -> EspThemePalette("#0B0F14", "#121821", "#18212E", "#E6EDF3", "#8B98A8", "#FF8A5B", "#0B0F14", "rgba(255,255,255,0.10)")
         }
         return """
             :root {
               --rl-bg: $bg; --rl-panel: $panel; --rl-panel2: $panel2;
-              --rl-text: $text; --rl-muted: $muted; --rl-accent: $accent; --rl-border: $border;
+              --rl-text: $text; --rl-muted: $muted; --rl-accent: $accent;
+              --rl-btn-text: $btnText; --rl-border: $border;
             }
             html, body {
               background: var(--rl-bg) !important;
@@ -367,7 +379,7 @@ class MainActivity : AppCompatActivity() {
               letter-spacing: -0.02em !important;
             }
             a { color: var(--rl-accent) !important; }
-            .card, .box, .panel, fieldset, section, form {
+            .card, .box, .panel, fieldset, section, body > form {
               background: var(--rl-panel) !important;
               border: 1px solid var(--rl-border) !important;
               border-radius: 16px !important;
@@ -375,7 +387,15 @@ class MainActivity : AppCompatActivity() {
               padding: 14px !important;
               margin-bottom: 12px !important;
             }
-            input, select, textarea {
+            .card form, .box form, .panel form, section form {
+              background: transparent !important;
+              border: none !important;
+              box-shadow: none !important;
+              padding: 0 !important;
+              margin-bottom: 0 !important;
+            }
+            input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="submit"]):not([type="button"]),
+            select, textarea {
               background: var(--rl-panel2) !important;
               color: var(--rl-text) !important;
               border: 1px solid var(--rl-border) !important;
@@ -384,15 +404,31 @@ class MainActivity : AppCompatActivity() {
               font-size: 15px !important;
               box-sizing: border-box !important;
             }
+            input[type="checkbox"], input[type="radio"], input[type="range"] {
+              accent-color: var(--rl-accent) !important;
+            }
             button, input[type="submit"], input[type="button"], .btn {
               background: var(--rl-accent) !important;
-              color: #FFFFFF !important;
+              color: var(--rl-btn-text) !important;
               border: none !important;
               border-radius: 999px !important;
               padding: 10px 16px !important;
               font-weight: 600 !important;
               font-size: 14px !important;
               cursor: pointer !important;
+            }
+            button.sec, .btn.sec {
+              background: var(--rl-panel2) !important;
+              color: var(--rl-text) !important;
+              border: 1px solid var(--rl-border) !important;
+            }
+            button.ok, .btn.ok {
+              background: #16A34A !important;
+              color: #FFFFFF !important;
+            }
+            button.err, .btn.err, button.remove-btn, .remove-btn {
+              background: #DC2626 !important;
+              color: #FFFFFF !important;
             }
             table {
               width: 100% !important;
@@ -417,7 +453,7 @@ class MainActivity : AppCompatActivity() {
               bottom: 18px !important;
               z-index: 2147483647 !important;
               background: var(--rl-accent) !important;
-              color: #FFFFFF !important;
+              color: var(--rl-btn-text) !important;
               border: 1px solid rgba(255,255,255,0.22) !important;
               border-radius: 999px !important;
               padding: 11px 18px !important;
@@ -443,6 +479,80 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
+    private fun normalizeHostKey(host: String): String =
+        host.trim().lowercase().replace(Regex("[^a-z0-9._-]"), "_")
+
+    private fun getCredsForHost(host: String): Pair<String, String> {
+        val h = normalizeHostKey(host)
+        if (h.isNotEmpty()) {
+            val hostUser = prefs.getString("espUser_$h", null)
+            val hostPass = prefs.getString("espPass_$h", null)
+            if (!hostUser.isNullOrEmpty() || !hostPass.isNullOrEmpty()) {
+                return Pair(hostUser.orEmpty(), hostPass.orEmpty())
+            }
+            val savedHub = normalizeHostKey(prefs.getString("espHubHost", "").orEmpty())
+            if (savedHub.isNotEmpty() && savedHub != h) {
+                // Do not send Hub credentials blindly to a different LAN host
+                return Pair("", "")
+            }
+        }
+        return Pair(
+            prefs.getString("espUser", "").orEmpty(),
+            prefs.getString("espPass", "").orEmpty()
+        )
+    }
+
+    private fun executeLanRequest(urlStr: String, method: String, formBody: String): String {
+        val t0 = System.currentTimeMillis()
+        val out = JSONObject()
+        try {
+            val u = URL(urlStr)
+            val host = u.host.orEmpty().lowercase()
+            if (!isLanEspHost(host)) {
+                out.put("ok", false)
+                out.put("error", "Not a LAN host")
+                return out.toString()
+            }
+            val conn = (u.openConnection() as HttpURLConnection).apply {
+                requestMethod = method.uppercase()
+                connectTimeout = 2500
+                readTimeout = 5000
+                instanceFollowRedirects = true
+                useCaches = false
+                val (user, pass) = getCredsForHost(host)
+                if (user.isNotEmpty() || pass.isNotEmpty()) {
+                    val creds = "$user:$pass"
+                    val b64 = Base64.encodeToString(creds.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                    setRequestProperty("Authorization", "Basic $b64")
+                }
+                if (requestMethod == "POST") {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+                }
+            }
+            if (conn.requestMethod == "POST") {
+                conn.outputStream.use { os ->
+                    os.write(formBody.toByteArray(Charsets.UTF_8))
+                    os.flush()
+                }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..399) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            conn.disconnect()
+            out.put("ok", code in 200..299)
+            out.put("status", code)
+            out.put("ms", System.currentTimeMillis() - t0)
+            out.put("body", body.take(2000))
+        } catch (e: Exception) {
+            out.put("ok", false)
+            out.put("status", 0)
+            out.put("ms", System.currentTimeMillis() - t0)
+            out.put("error", e.message ?: "LAN request failed")
+        }
+        return out.toString()
+    }
+
     inner class AndroidBridge(private val ctx: Context) {
 
         @JavascriptInterface
@@ -455,6 +565,7 @@ class MainActivity : AppCompatActivity() {
                 put("hasPass", !prefs.getString("espPass", "").isNullOrEmpty())
                 put("lanDirect", prefs.getBoolean("lanDirect", true))
                 put("theme", prefs.getString("theme", "atelier") ?: "atelier")
+                put("hubHost", prefs.getString("espHubHost", "") ?: "")
             }
             return obj.toString()
         }
@@ -472,8 +583,32 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun setHubHost(host: String) {
+            val h = normalizeHostKey(host)
+            if (h.isNotEmpty()) {
+                prefs.edit().putString("espHubHost", h).apply()
+            }
+        }
+
+        @JavascriptInterface
+        fun saveEspPrefsForHost(host: String, user: String, pass: String) {
+            val h = normalizeHostKey(host)
+            if (h.isEmpty()) return
+            val ed = prefs.edit()
+            ed.putString("espUser_$h", user.trim())
+            if (pass.isNotEmpty()) {
+                ed.putString("espPass_$h", pass)
+            }
+            ed.apply()
+            authAttempts.remove(h)
+        }
+
+        @JavascriptInterface
         fun clearEspPass() {
-            prefs.edit().remove("espPass").apply()
+            val ed = prefs.edit()
+            ed.remove("espPass")
+            prefs.all.keys.filter { it.startsWith("espPass_") }.forEach { ed.remove(it) }
+            ed.apply()
             authAttempts.clear()
         }
 
@@ -505,55 +640,21 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun lanRequest(urlStr: String, method: String, formBody: String): String {
-            val t0 = System.currentTimeMillis()
-            val out = JSONObject()
-            try {
-                val u = URL(urlStr)
-                val host = u.host.orEmpty().lowercase()
-                if (!isLanEspHost(host)) {
-                    out.put("ok", false)
-                    out.put("error", "Not a LAN host")
-                    return out.toString()
-                }
-                val conn = (u.openConnection() as HttpURLConnection).apply {
-                    requestMethod = method.uppercase()
-                    connectTimeout = 3500
-                    readTimeout = 6000
-                    instanceFollowRedirects = true
-                    useCaches = false
-                    val user = prefs.getString("espUser", "").orEmpty()
-                    val pass = prefs.getString("espPass", "").orEmpty()
-                    if (user.isNotEmpty() || pass.isNotEmpty()) {
-                        val creds = "$user:$pass"
-                        val b64 = Base64.encodeToString(creds.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-                        setRequestProperty("Authorization", "Basic $b64")
-                    }
-                    if (requestMethod == "POST") {
-                        doOutput = true
-                        setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+            return executeLanRequest(urlStr, method, formBody)
+        }
+
+        @JavascriptInterface
+        fun lanRequestAsync(reqId: String, urlStr: String, method: String, formBody: String) {
+            lanExecutor.execute {
+                val json = executeLanRequest(urlStr, method, formBody)
+                val js = "window.__androidLanResolve && window.__androidLanResolve(${JSONObject.quote(reqId)}, ${JSONObject.quote(json)});"
+                webView.post {
+                    try {
+                        webView.evaluateJavascript(js, null)
+                    } catch (_: Exception) {
                     }
                 }
-                if (conn.requestMethod == "POST") {
-                    conn.outputStream.use { os ->
-                        os.write(formBody.toByteArray(Charsets.UTF_8))
-                        os.flush()
-                    }
-                }
-                val code = conn.responseCode
-                val stream = if (code in 200..399) conn.inputStream else conn.errorStream
-                val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
-                conn.disconnect()
-                out.put("ok", code in 200..299)
-                out.put("status", code)
-                out.put("ms", System.currentTimeMillis() - t0)
-                out.put("body", body.take(2000))
-            } catch (e: Exception) {
-                out.put("ok", false)
-                out.put("status", 0)
-                out.put("ms", System.currentTimeMillis() - t0)
-                out.put("error", e.message ?: "LAN request failed")
             }
-            return out.toString()
         }
 
         @JavascriptInterface
