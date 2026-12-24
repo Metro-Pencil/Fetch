@@ -1,4 +1,4 @@
-  const APP_VERSION = '3.37.0';
+  const APP_VERSION = '3.37.1';
   document.getElementById('version-badge').textContent = 'v' + APP_VERSION;
 
   const VIEW_ORDER = ['dashboard', 'graphs', 'controls', 'system'];
@@ -537,7 +537,7 @@ function showView(name, slideDir){
   renderHeroGaugeSvg(42, '#F5A66B');
 
 
-  // v3.37.0: keep Android APK status bar & ESP32 CSS overlay synced with active dashboard theme
+  // v3.37.1: keep Android APK status bar & ESP32 CSS overlay synced with active dashboard theme
   (function(){
     const syncTheme = () => {
       try {

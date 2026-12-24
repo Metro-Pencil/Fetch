@@ -1,3 +1,8 @@
+## v3.37.1 (Android APK Adaptive Launcher Icon Synced to Website Icon)
+- **Android APK Adaptive Icon (`android_app/app/src/main/res/`)**: Added full Android 8+ adaptive launcher icons (`mipmap-anydpi-v26/ic_launcher.xml`, `ic_launcher_round.xml`, `drawable-nodpi/ic_launcher_foreground.png`, `values/ic_launcher_background.xml`) plus properly scaled `ic_launcher.png` and `ic_launcher_round.png` across `mdpi`–`xxxhdpi` generated directly from the website's `icon-maskable-512.png` / `icon-512.png`, and added `android:roundIcon="@mipmap/ic_launcher_round"` to `AndroidManifest.xml`.
+- **CI Auto-Sync (`.github/workflows/build-apk.yml`)**: Added a build step that automatically regenerates the APK's adaptive and legacy launcher icons from the repository's live website icon (`icon-maskable-512.png` / `icon-512.png`) on every build, and added `icon-*.png` / `favicon-48.png` / `apple-touch-icon.png` to the workflow push triggers.
+- **Preserved**: Kept the `EspThemePalette` refactor in `MainActivity.kt` from your `v3.37.0 (1)` zip.
+
 ## v3.37.0 (2026-12-24)
 - Added Android APK Direct LAN mode, silent HTTP Basic Auth auto-login (`onReceivedHttpAuthRequest`), and automatic dashboard theme CSS overlay (Atelier / Kinetic / Obsidian) plus floating `← Dashboard` button on ESP32 and ESP32-C3 Mini web pages.
 - Added native `AndroidBridge.lanRequest()` fast-path in `cloud.js` so supported controls (`setPowerMode`, `addWifi`, `setPreferredWifi`, `setOpenFallback`, `otaUrl`) execute directly over LAN in milliseconds on home Wi-Fi and automatically fall back to Firebase when away.

@@ -9,6 +9,9 @@ on:
       - '*.css'
       - 'app-version.json'
       - 'manifest.json'
+      - 'icon-*.png'
+      - 'favicon-48.png'
+      - 'apple-touch-icon.png'
       - 'android_app/**'
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
@@ -42,6 +45,75 @@ jobs:
             fi
           done
           ls -lh android_app/app/src/main/assets/www/
+
+      - name: Sync APK launcher icon from live website icon
+        run: |
+          python3 -m pip install --quiet pillow || true
+          python3 - << 'PY'
+          import io, os
+          from pathlib import Path
+          try:
+              from PIL import Image, ImageDraw
+          except ImportError:
+              print("Pillow unavailable; keeping checked-in adaptive icons.")
+              raise SystemExit(0)
+
+          candidates = [
+              "icon-maskable-512.png",
+              "icon-512.png",
+              "icon-192.png",
+              "apple-touch-icon.png",
+              "favicon-48.png",
+          ]
+          src_path = next((Path(c) for c in candidates if Path(c).is_file()), None)
+          if not src_path:
+              print("No website icon found in repo root; keeping existing APK icons.")
+              raise SystemExit(0)
+
+          im = Image.open(src_path).convert("RGBA")
+          bg_r, bg_g, bg_b, _ = im.getpixel((0, 0))
+          bg_hex = f"#{bg_r:02X}{bg_g:02X}{bg_b:02X}"
+
+          res_dir = Path("android_app/app/src/main/res")
+          (res_dir / "drawable-nodpi").mkdir(parents=True, exist_ok=True)
+          (res_dir / "values").mkdir(parents=True, exist_ok=True)
+          (res_dir / "mipmap-anydpi-v26").mkdir(parents=True, exist_ok=True)
+
+          fg = Image.new("RGBA", (432, 432), (bg_r, bg_g, bg_b, 255))
+          scaled = im.resize((324, 324), Image.LANCZOS)
+          fg.paste(scaled, (54, 54), scaled)
+          fg.save(res_dir / "drawable-nodpi/ic_launcher_foreground.png", format="PNG", optimize=True)
+
+          (res_dir / "values/ic_launcher_background.xml").write_text(
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<resources>\n'
+              f'    <color name="ic_launcher_background">{bg_hex}</color>\n'
+              '</resources>\n',
+              encoding="utf-8",
+          )
+
+          adaptive = (
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+              '    <background android:drawable="@color/ic_launcher_background" />\n'
+              '    <foreground android:drawable="@drawable/ic_launcher_foreground" />\n'
+              '</adaptive-icon>\n'
+          )
+          (res_dir / "mipmap-anydpi-v26/ic_launcher.xml").write_text(adaptive, encoding="utf-8")
+          (res_dir / "mipmap-anydpi-v26/ic_launcher_round.xml").write_text(adaptive, encoding="utf-8")
+
+          for dname, px in [("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)]:
+              d = res_dir / f"mipmap-{dname}"
+              d.mkdir(parents=True, exist_ok=True)
+              im.resize((px, px), Image.LANCZOS).convert("RGB").save(d / "ic_launcher.png", format="PNG", optimize=True)
+              mask = Image.new("L", (px, px), 0)
+              ImageDraw.Draw(mask).ellipse((0, 0, px - 1, px - 1), fill=255)
+              rnd = Image.new("RGBA", (px, px), (0, 0, 0, 0))
+              rnd.paste(im.resize((px, px), Image.LANCZOS), (0, 0), mask)
+              rnd.save(d / "ic_launcher_round.png", format="PNG", optimize=True)
+
+          print(f"Synced APK adaptive + mipmap icons from {src_path} (bg={bg_hex})")
+          PY
 
       - name: Sync app version from app-version.json
         env:
