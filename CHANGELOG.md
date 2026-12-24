@@ -1,3 +1,10 @@
+## v3.37.0 (2026-12-24)
+- Added Android APK Direct LAN mode, silent HTTP Basic Auth auto-login (`onReceivedHttpAuthRequest`), and automatic dashboard theme CSS overlay (Atelier / Kinetic / Obsidian) plus floating `← Dashboard` button on ESP32 and ESP32-C3 Mini web pages.
+- Added native `AndroidBridge.lanRequest()` fast-path in `cloud.js` so supported controls (`setPowerMode`, `addWifi`, `setPreferredWifi`, `setOpenFallback`, `otaUrl`) execute directly over LAN in milliseconds on home Wi-Fi and automatically fall back to Firebase when away.
+
+## v3.36.2 (2026-12-24)
+- Fixed all graphs failing to load earlier readings when panning left, zooming out, or switching time ranges: replaced exponentially growing `limitToLast` tail re-downloads with true cursor-based backward paging (`endAt` on `t` with bounded `$key` fallback), coalesced concurrent fetches via `olderFetchPromise`, and added multi-page progressive loading in `onViewChanged()` and `applyRangeSelection()`.
+
 ## v3.36.1 (2026-12-23)
 - Fixed `.github/workflows/build-apk.yml` version sync step so `versionName` keeps its quotes in `android_app/app/build.gradle.kts`.
 

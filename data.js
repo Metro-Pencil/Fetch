@@ -806,16 +806,36 @@
   // gets zero new ones back, and permanently sets noMoreHistory = true
   // on the very first pan-to-the-edge, even with thousands of readings
   // still unloaded.
+  const OLDER_PAGE_SIZE = 1500; // ~25h per cursor page (~120 KB) without re-downloading newer readings
+
   async function fetchReadingsPage(host, limit){
     try {
       const data = await fbGet(host, 'orderBy=%22t%22&limitToLast=' + limit);
-      return { data, limitUsed: limit };
+      return { data, limitUsed: limit, mode: 't' };
     } catch (err) {
-      console.warn('orderBy="t" query failed (' + err.message + '), falling back to $key ordering. ' +
+      console.warn('orderBy="t" query failed (' + err.message + '), falling back to bounded $key ordering. ' +
         'Add {"rules":{"readings":{".indexOn":["t"]}}} to your Firebase rules to fix this properly.');
-      const fallbackLimit = Math.max(limit, FALLBACK_KEY_LIMIT);
-      const data = await fbGet(host, 'orderBy=%22$key%22&limitToLast=' + fallbackLimit);
-      return { data, limitUsed: fallbackLimit };
+      const upperKey = String(Math.floor(Date.now() / 1000) + 86400);
+      const fallbackLimit = Math.max(limit, 400);
+      const data = await fbGet(host, 'orderBy=%22$key%22&startAt=%221700000000%22&endAt=%22' + upperKey + '%22&limitToLast=' + fallbackLimit);
+      return { data, limitUsed: fallbackLimit, mode: 'key' };
+    }
+  }
+
+  // v3.36.2: True cursor-based backward pagination — fetches ONLY readings older than beforeEpochSec
+  // instead of re-downloading an exponentially growing tail (400 -> 800 -> ... -> 50000) every page.
+  async function fetchReadingsOlderThan(host, beforeEpochSec, limit = OLDER_PAGE_SIZE){
+    const endSec = Math.floor(beforeEpochSec);
+    if (!Number.isFinite(endSec) || endSec <= ABSOLUTE_EPOCH_THRESHOLD_S) {
+      return { data: null, mode: 'done' };
+    }
+    try {
+      const data = await fbGet(host, 'orderBy=%22t%22&endAt=' + endSec + '&limitToLast=' + limit);
+      return { data, mode: 't' };
+    } catch (err) {
+      console.warn('Cursor orderBy="t" failed (' + err.message + '), falling back to bounded $key cursor.');
+      const data = await fbGet(host, 'orderBy=%22$key%22&startAt=%221700000000%22&endAt=%22' + String(endSec) + '%22&limitToLast=' + limit);
+      return { data, mode: 'key' };
     }
   }
   // v2.15.0 — the firmware got a real RTC. Readings logged since then carry

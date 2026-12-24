@@ -1,3 +1,4 @@
+  let lastKnownC3Ip = '';
   // ---------- device status (current IP/SSID, reported by the firmware) ----------
   // Added because mDNS's roomlogger.local turned out to be unreliable
   // across Android versions -- this reads status.json off the same RTDB
@@ -78,6 +79,7 @@
     const lastSeenSec = Number(c3.lastSeen || 0);
     const ageMs = lastSeenSec > 1e9 ? Math.max(0, Date.now() - lastSeenSec * 1000) : Infinity;
     const online = ageMs <= 3 * 60 * 1000;
+    if (c3 && c3.ip) lastKnownC3Ip = String(c3.ip).trim();
     headPill.textContent = online ? 'ONLINE' : 'OFFLINE';
     headPill.className = 'status-pill ' + (online ? 'ok' : 'err');
 
@@ -1489,7 +1491,132 @@
     }
   }
 
+  function isApkBridge(){
+    return !!(window.AndroidBridge && typeof window.AndroidBridge.lanRequest === 'function');
+  }
+
+  function apkGetPrefsSafe(){
+    if (!isApkBridge()) return null;
+    try { return JSON.parse(window.AndroidBridge.getEspPrefs() || '{}'); }
+    catch(_){ return null; }
+  }
+
+  function initApkLanUi(){
+    const card = document.getElementById('card-apk-lan');
+    if (!card) return;
+    if (!isApkBridge()){ card.style.display = 'none'; return; }
+    card.style.display = '';
+    const p = apkGetPrefsSafe() || {};
+    const uEl = document.getElementById('apk-esp-user');
+    const pEl = document.getElementById('apk-esp-pass');
+    const dEl = document.getElementById('apk-lan-direct');
+    const pill = document.getElementById('apk-lan-pill');
+    if (uEl && p.user) uEl.value = p.user;
+    if (pEl && p.hasPass) pEl.placeholder = 'Saved on device (enter to change)';
+    if (dEl) dEl.checked = p.lanDirect !== false;
+    if (pill) pill.textContent = (p.lanDirect !== false) ? 'Direct LAN On' : 'Firebase Mode';
+    try {
+      const theme = (typeof getActiveTheme === 'function') ? getActiveTheme() : (document.documentElement.getAttribute('data-theme') || 'atelier');
+      if (window.AndroidBridge.setTheme) window.AndroidBridge.setTheme(theme);
+    } catch(_){}
+  }
+
+  function apkSaveLanPrefs(){
+    if (!isApkBridge()) return;
+    const u = (document.getElementById('apk-esp-user')?.value || '').trim();
+    const p = document.getElementById('apk-esp-pass')?.value || '';
+    const d = !!document.getElementById('apk-lan-direct')?.checked;
+    window.AndroidBridge.saveEspPrefs(u, p, d);
+    const pEl = document.getElementById('apk-esp-pass');
+    if (pEl){ pEl.value = ''; if (p) pEl.placeholder = 'Saved on device (enter to change)'; }
+    const pill = document.getElementById('apk-lan-pill');
+    if (pill) pill.textContent = d ? 'Direct LAN On' : 'Firebase Mode';
+    showToast('APK auto-login & LAN settings saved');
+  }
+
+  function apkOpenEsp(path){
+    const ip = (typeof lastKnownDeviceIp === 'string' && lastKnownDeviceIp) ? lastKnownDeviceIp : '';
+    if (!ip){ showToast('ESP32 IP not known yet — tap Refresh first'); return; }
+    const url = 'http://' + ip + (path || '/');
+    if (isApkBridge() && window.AndroidBridge.openEspPage){
+      window.AndroidBridge.openEspPage(url);
+    } else {
+      window.open(url, '_blank');
+    }
+  }
+
+  function apkOpenC3(){
+    const ip = lastKnownC3Ip || '';
+    if (!ip){ showToast('ESP32-C3 Mini IP not known yet — tap Refresh first'); return; }
+    const url = 'http://' + ip + '/';
+    if (isApkBridge() && window.AndroidBridge.openEspPage){
+      window.AndroidBridge.openEspPage(url);
+    } else {
+      window.open(url, '_blank');
+    }
+  }
+
+  function buildDirectLanCall(payloadObj, ip){
+    if (!payloadObj || !ip) return null;
+    const enc = (k, v) => encodeURIComponent(k) + '=' + encodeURIComponent(v == null ? '' : String(v));
+    switch (payloadObj.action){
+      case 'setPowerMode':
+        return { url: 'http://' + ip + '/power-saving', method: 'POST', body: enc('mode', payloadObj.mode) };
+      case 'addWifi': {
+        const parts = [enc('ssid', payloadObj.ssid), enc('password', payloadObj.password || '')];
+        if (payloadObj.ip) parts.push(enc('ip', payloadObj.ip));
+        if (payloadObj.gateway) parts.push(enc('gateway', payloadObj.gateway));
+        if (payloadObj.subnet) parts.push(enc('subnet', payloadObj.subnet));
+        if (payloadObj.dns) parts.push(enc('dns', payloadObj.dns));
+        return { url: 'http://' + ip + '/wifi', method: 'POST', body: parts.join('&') };
+      }
+      case 'setPreferredWifi':
+        return { url: 'http://' + ip + '/wifi/preferred', method: 'POST', body: enc('ssid', payloadObj.ssid || '') };
+      case 'setOpenFallback':
+        return { url: 'http://' + ip + '/wifi/open-fallback', method: 'POST', body: enc('enabled', payloadObj.enabled ? '1' : '0') };
+      case 'otaUrl':
+        return { url: 'http://' + ip + '/update-url', method: 'POST', body: enc('url', payloadObj.url || '') };
+      default:
+        return null;
+    }
+  }
+
+  function tryDirectLanCommand(payloadObj){
+    if (!isApkBridge()) return null;
+    const p = apkGetPrefsSafe();
+    if (!p || p.lanDirect === false) return null;
+    const ip = (typeof lastKnownDeviceIp === 'string' && lastKnownDeviceIp) ? lastKnownDeviceIp : '';
+    const call = buildDirectLanCall(payloadObj, ip);
+    if (!call) return null;
+    try {
+      const raw = window.AndroidBridge.lanRequest(call.url, call.method, call.body);
+      const res = JSON.parse(raw || '{}');
+      return res;
+    } catch(_){
+      return null;
+    }
+  }
+
+  document.addEventListener('DOMContentLoaded', initApkLanUi);
+
   function sendCloudCommand(payloadObj, waitingMsg, slotKey, forceNow){
+    // v3.37.0 APK Direct LAN fast-path: skip Firebase round-trip when on home Wi-Fi
+    if (!payloadObj || !payloadObj._skipLan){
+      const lanRes = tryDirectLanCommand(payloadObj);
+      if (lanRes && lanRes.ok){
+        const ms = lanRes.ms || 0;
+        const msg = 'Direct LAN applied (' + ms + ' ms)' + (lanRes.body ? (': ' + lanRes.body.slice(0, 80)) : '');
+        setCloudCmdStatus(msg, 'ok');
+        showToast('⚡ Direct LAN (' + ms + ' ms)');
+        setTimeout(() => { try { fetchStatus(); } catch(_){} }, 600);
+        return true;
+      }
+      if (lanRes && lanRes.status === 401){
+        setCloudCmdStatus('ESP32 rejected APK login — update username/password in APK Direct LAN card.', 'err');
+        showToast('ESP32 login rejected — check APK Settings');
+        return false;
+      }
+    }
     const inferredSlot = slotKey || (
       payloadObj && payloadObj.action === 'setPowerMode' ? 'power-mode' :
       payloadObj && /^(addWifi|removeWifi|setPreferredWifi|setOpenFallback)$/.test(payloadObj.action) ? 'wifi-control' :

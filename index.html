@@ -541,8 +541,8 @@
 <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
 <link rel="preload" as="image" href="bg-backdrop.jpg">
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="base.css?v=3.36.1">
-<link rel="stylesheet" href="themes.css?v=3.36.1">
+<link rel="stylesheet" href="base.css?v=3.37.0">
+<link rel="stylesheet" href="themes.css?v=3.37.0">
 </head>
 <body>
 <!-- Apple Music-style animated halftone backdrop -->
@@ -598,7 +598,7 @@
     <div class="brand">
       <div class="led" id="fb-led"></div>
       <div>
-        <h1>Room Logger <span id="version-badge" style="font-size:10px;color:var(--muted-2);background:var(--panel-2);border:1px solid var(--border);border-radius:999px;padding:2px 7px;vertical-align:middle;margin-left:6px;">v3.36.1</span></h1>
+        <h1>Room Logger <span id="version-badge" style="font-size:10px;color:var(--muted-2);background:var(--panel-2);border:1px solid var(--border);border-radius:999px;padding:2px 7px;vertical-align:middle;margin-left:6px;">v3.37.0</span></h1>
         <div class="sub">esp32 · dht22 · firebase rtdb</div>
       </div>
     </div>
@@ -974,7 +974,7 @@
           </div>
         </div>
 
-        <!-- Chaos Lab: Cosmetic Fault Injection, Overlay Graphs & Algorithm Accuracy Meter (v3.36.1) -->
+        <!-- Chaos Lab: Cosmetic Fault Injection, Overlay Graphs & Algorithm Accuracy Meter (v3.37.0) -->
         <div class="card expandable-card" id="card-chaos-lab" onclick="toggleCardExpand(event, this)">
           <div class="card-head-toggle" style="margin-bottom:4px;">
             <h2>Chaos Lab · Fault Stress &amp; Accuracy</h2>
@@ -1194,6 +1194,44 @@
           </div>
         </div>
 
+        <!-- APK Direct LAN & Auto-Login (shown automatically inside Android APK) -->
+        <div class="card" id="card-apk-lan" style="display:none;">
+          <div class="card-head-toggle" style="cursor:default;">
+            <h2>APK Direct LAN &amp; Auto-Login</h2>
+            <div class="card-head-meta">
+              <span class="status-pill ok" id="apk-lan-pill">APK Ready</span>
+            </div>
+          </div>
+          <div class="ota-meta" id="apk-lan-meta" style="margin-bottom:10px;">
+            Controls talk directly to your ESP32 over local Wi-Fi (instant, skipping Firebase) and auto-fallback to Firebase when away. Opening any ESP page auto-logs you in and applies your dashboard theme CSS.
+          </div>
+          <div class="ota-form">
+            <div class="field-row">
+              <label for="apk-esp-user">ESP32 Admin Username</label>
+              <input type="text" id="apk-esp-user" placeholder="e.g. admin" autocomplete="off">
+            </div>
+            <div class="field-row">
+              <label for="apk-esp-pass">ESP32 Admin Password (saved on phone for auto-login)</label>
+              <input type="password" id="apk-esp-pass" placeholder="Leave blank to keep saved password" autocomplete="off">
+            </div>
+            <div class="field-row" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+              <label for="apk-lan-direct" style="margin:0;">Direct LAN controls first (skip Firebase on home Wi-Fi)</label>
+              <input type="checkbox" id="apk-lan-direct" checked style="width:20px;height:20px;accent-color:var(--accent);">
+            </div>
+            <div class="controls-row">
+              <button type="button" class="btn-primary" onclick="apkSaveLanPrefs()">Save Auto-Login</button>
+              <button type="button" class="btn-ghost" onclick="apkOpenEsp('/')">Open ESP32 UI</button>
+              <button type="button" class="btn-ghost" onclick="apkOpenC3()">Open C3 Mini UI</button>
+            </div>
+            <div class="controls-row" style="margin-top:6px;">
+              <button type="button" class="btn-ghost" onclick="apkOpenEsp('/wifi')">ESP WiFi</button>
+              <button type="button" class="btn-ghost" onclick="apkOpenEsp('/power-saving')">ESP Power</button>
+              <button type="button" class="btn-ghost" onclick="apkOpenEsp('/update')">ESP OTA</button>
+              <button type="button" class="btn-ghost" onclick="apkOpenEsp('/espnow')">ESP-NOW</button>
+            </div>
+          </div>
+        </div>
+
         <!-- Firmware / OTA -->
         <div class="card ota-card expandable-card" id="card-ota" onclick="toggleCardExpand(event, this)">
           <div class="card-head-toggle">
@@ -1379,11 +1417,11 @@
           <div class="card-head-toggle" style="margin-bottom:4px;">
             <h2>App Theme &amp; Updates</h2>
             <div class="card-head-meta">
-              <span class="minimal-pill-hint">v3.36.1</span>
+              <span class="minimal-pill-hint">v3.37.0</span>
               <span class="expand-chevron" aria-hidden="true">&#9662;</span>
             </div>
           </div>
-          <div class="ota-meta" id="app-ver-meta">Running <b>v3.36.1</b> · checking GitHub for updates…</div>
+          <div class="ota-meta" id="app-ver-meta">Running <b>v3.37.0</b> · checking GitHub for updates…</div>
           <div class="card-detail-drawer">
             <div class="card-detail-content">
               <div class="card-detail-inner-pad">
@@ -1438,7 +1476,7 @@
     <!-- ==================== 4. SYSTEM (STORAGE, RAM & DIAGNOSTICS) ==================== -->
     <div id="view-system" class="tab-view" role="tabpanel">
       <div class="section-stack">
-        <!-- One-Click Repo Zip Deployer & Actions Monitor (v3.36.1) -->
+        <!-- One-Click Repo Zip Deployer & Actions Monitor (v3.37.0) -->
         <div class="card" id="card-repo-deploy">
           <div class="card-head-toggle" style="margin-bottom:4px;">
             <h2>One-Click Repo Deployer</h2>
@@ -1593,14 +1631,14 @@
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/hammer.js/2.0.8/hammer.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/chartjs-plugin-zoom/2.2.0/chartjs-plugin-zoom.min.js"></script>
-<script defer src="ui.js?v=3.36.1"></script>
-<script defer src="data.js?v=3.36.1"></script>
-<script defer src="cloud.js?v=3.36.1"></script>
-<script defer src="charts.js?v=3.36.1"></script>
-<script defer src="analytics.js?v=3.36.1"></script>
+<script defer src="ui.js?v=3.37.0"></script>
+<script defer src="data.js?v=3.37.0"></script>
+<script defer src="cloud.js?v=3.37.0"></script>
+<script defer src="charts.js?v=3.37.0"></script>
+<script defer src="analytics.js?v=3.37.0"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-<script defer src="recovery.js?v=3.36.1"></script>
-<script defer src="deploy.js?v=3.36.1"></script>
-<script defer src="chaos.js?v=3.36.1"></script>
+<script defer src="recovery.js?v=3.37.0"></script>
+<script defer src="deploy.js?v=3.37.0"></script>
+<script defer src="chaos.js?v=3.37.0"></script>
 </body>
 </html>

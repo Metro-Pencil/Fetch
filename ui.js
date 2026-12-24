@@ -1,4 +1,4 @@
-  const APP_VERSION = '3.36.1';
+  const APP_VERSION = '3.37.0';
   document.getElementById('version-badge').textContent = 'v' + APP_VERSION;
 
   const VIEW_ORDER = ['dashboard', 'graphs', 'controls', 'system'];
@@ -536,3 +536,18 @@ function showView(name, slideDir){
   // Initial Hero Gauge render before first network response
   renderHeroGaugeSvg(42, '#F5A66B');
 
+
+  // v3.37.0: keep Android APK status bar & ESP32 CSS overlay synced with active dashboard theme
+  (function(){
+    const syncTheme = () => {
+      try {
+        const t = document.documentElement.getAttribute('data-theme') || localStorage.getItem('rl_theme') || 'atelier';
+        if (window.AndroidBridge && typeof window.AndroidBridge.setTheme === 'function'){
+          window.AndroidBridge.setTheme(t);
+        }
+      } catch(_){}
+    };
+    const obs = new MutationObserver(syncTheme);
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    document.addEventListener('DOMContentLoaded', syncTheme);
+  })();

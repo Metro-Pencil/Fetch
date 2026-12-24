@@ -6,6 +6,7 @@ import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -13,6 +14,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
 import android.webkit.CookieManager
+import android.webkit.HttpAuthHandler
 import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -25,14 +27,24 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private var assetServer: LocalAssetServer? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var homeUrl: String = ""
+    private val authAttempts = ConcurrentHashMap<String, Int>()
+
+    private val prefs by lazy {
+        getSharedPreferences("room_logger_apk", Context.MODE_PRIVATE)
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -60,11 +72,10 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         assetServer = LocalAssetServer(assets).also { it.start() }
-        val homeUrl = "http://127.0.0.1:${assetServer!!.port}/index.html"
+        homeUrl = "http://127.0.0.1:${assetServer!!.port}/index.html"
 
-        webView = WebView(this).apply {
-            setBackgroundColor(0xFF0B1120.toInt())
-        }
+        webView = WebView(this)
+        applyNativeThemeColors(prefs.getString("theme", "atelier") ?: "atelier")
         setContentView(webView)
 
         CookieManager.getInstance().setAcceptCookie(true)
@@ -96,12 +107,10 @@ class MainActivity : AppCompatActivity() {
                 val host = uri.host.orEmpty().lowercase()
                 val scheme = uri.scheme.orEmpty().lowercase()
 
-                // Keep local dashboard and local LAN ESP32 / ESP32-C3 web UIs inside the app
                 if (scheme == "http" || scheme == "https") {
                     if (isLocalHost(host)) {
                         return false
                     }
-                    // Open external websites (GitHub, etc.) in the default browser
                     try {
                         startActivity(Intent(Intent.ACTION_VIEW, uri))
                     } catch (_: Exception) {
@@ -111,10 +120,57 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
 
+            override fun onReceivedHttpAuthRequest(
+                view: WebView?,
+                handler: HttpAuthHandler?,
+                host: String?,
+                realm: String?
+            ) {
+                val h = host.orEmpty().lowercase()
+                if (handler == null || !isLanEspHost(h)) {
+                    handler?.cancel()
+                    return
+                }
+                val user = prefs.getString("espUser", "").orEmpty()
+                val pass = prefs.getString("espPass", "").orEmpty()
+                if (user.isEmpty() && pass.isEmpty()) {
+                    handler.cancel()
+                    runOnUiThread {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Save your ESP32 login in Dashboard Settings for auto-login",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    return
+                }
+                val tries = (authAttempts[h] ?: 0) + 1
+                authAttempts[h] = tries
+                if (tries <= 2) {
+                    handler.proceed(user, pass)
+                } else {
+                    authAttempts.remove(h)
+                    handler.cancel()
+                    runOnUiThread {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "ESP32 rejected saved login — check credentials in Settings",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                // Inject helper to intercept blob: downloads cleanly on Android
-                val js = """
+                val uri = try { Uri.parse(url ?: "") } catch (_: Exception) { null }
+                val host = uri?.host.orEmpty().lowercase()
+                if (host.isNotEmpty()) {
+                    authAttempts.remove(host)
+                }
+
+                // Always inject blob download hook
+                val blobJs = """
                     (function() {
                       if (window.__rlAndroidHooked) return;
                       window.__rlAndroidHooked = true;
@@ -127,9 +183,7 @@ class MainActivity : AppCompatActivity() {
                             AndroidBridge.saveBase64File(filename || 'room-logger-export.json', mime || b.type || 'application/octet-stream', b64);
                           };
                           reader.readAsDataURL(b);
-                        }).catch(function(e) {
-                          console.error('Blob download failed', e);
-                        });
+                        }).catch(function(e) { console.error('Blob download failed', e); });
                       };
                       document.addEventListener('click', function(ev) {
                         var a = ev.target && ev.target.closest ? ev.target.closest('a[download]') : null;
@@ -142,7 +196,39 @@ class MainActivity : AppCompatActivity() {
                       }, true);
                     })();
                 """.trimIndent()
-                view?.evaluateJavascript(js, null)
+                view?.evaluateJavascript(blobJs, null)
+
+                // Inject custom Room Logger dashboard CSS + floating Back button on LAN ESP32 / C3 pages
+                if (isLanEspHost(host)) {
+                    val activeTheme = prefs.getString("theme", "atelier") ?: "atelier"
+                    val cssB64 = Base64.encodeToString(
+                        buildEspOverlayCss(activeTheme).toByteArray(Charsets.UTF_8),
+                        Base64.NO_WRAP
+                    )
+                    val overlayJs = """
+                        (function() {
+                          try {
+                            var css = atob('$cssB64');
+                            var st = document.getElementById('rl-apk-theme');
+                            if (!st) {
+                              st = document.createElement('style');
+                              st.id = 'rl-apk-theme';
+                              (document.head || document.documentElement).appendChild(st);
+                            }
+                            st.textContent = css;
+                            if (!document.getElementById('rl-back-dash')) {
+                              var btn = document.createElement('button');
+                              btn.id = 'rl-back-dash';
+                              btn.type = 'button';
+                              btn.textContent = '\u2190 Dashboard';
+                              btn.onclick = function() { AndroidBridge.goHome(); };
+                              document.body && document.body.appendChild(btn);
+                            }
+                          } catch(e) { console.error('Overlay inject err', e); }
+                        })();
+                    """.trimIndent()
+                    view?.evaluateJavascript(overlayJs, null)
+                }
             }
         }
 
@@ -232,8 +318,113 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun applyNativeThemeColors(theme: String) {
+        val bgHex = when (theme.lowercase()) {
+            "atelier" -> "#F3EFE9"
+            "kinetic" -> "#07090D"
+            else -> "#0B0F14"
+        }
+        val colorInt = Color.parseColor(bgHex)
+        runOnUiThread {
+            webView.setBackgroundColor(colorInt)
+            window.statusBarColor = colorInt
+            window.navigationBarColor = colorInt
+        }
+    }
+
+    private fun buildEspOverlayCss(theme: String): String {
+        val (bg, panel, panel2, text, muted, accent, border) = when (theme.lowercase()) {
+            "atelier" -> listOf("#F3EFE9", "#FAF7F2", "#EDE6DC", "#221D18", "#6B6156", "#9E6B43", "rgba(34,29,24,0.12)")
+            "kinetic" -> listOf("#07090D", "#0E1219", "#151B26", "#EBE9E4", "#8B93A1", "#F5A66B", "rgba(255,255,255,0.10)")
+            else -> listOf("#0B0F14", "#121821", "#18212E", "#E6EDF3", "#8B98A8", "#FF8A5B", "rgba(255,255,255,0.10)")
+        }
+        return """
+            :root {
+              --rl-bg: $bg; --rl-panel: $panel; --rl-panel2: $panel2;
+              --rl-text: $text; --rl-muted: $muted; --rl-accent: $accent; --rl-border: $border;
+            }
+            html, body {
+              background: var(--rl-bg) !important;
+              color: var(--rl-text) !important;
+              font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+              line-height: 1.5 !important;
+              margin: 0 !important;
+              padding: 14px 14px 78px 14px !important;
+              -webkit-font-smoothing: antialiased !important;
+            }
+            h1, h2, h3, h4 {
+              color: var(--rl-text) !important;
+              letter-spacing: -0.02em !important;
+            }
+            a { color: var(--rl-accent) !important; }
+            .card, .box, .panel, fieldset, section, form {
+              background: var(--rl-panel) !important;
+              border: 1px solid var(--rl-border) !important;
+              border-radius: 16px !important;
+              box-shadow: 0 4px 18px rgba(0,0,0,0.08) !important;
+              padding: 14px !important;
+              margin-bottom: 12px !important;
+            }
+            input, select, textarea {
+              background: var(--rl-panel2) !important;
+              color: var(--rl-text) !important;
+              border: 1px solid var(--rl-border) !important;
+              border-radius: 10px !important;
+              padding: 10px 12px !important;
+              font-size: 15px !important;
+              box-sizing: border-box !important;
+            }
+            button, input[type="submit"], input[type="button"], .btn {
+              background: var(--rl-accent) !important;
+              color: #FFFFFF !important;
+              border: none !important;
+              border-radius: 999px !important;
+              padding: 10px 16px !important;
+              font-weight: 600 !important;
+              font-size: 14px !important;
+              cursor: pointer !important;
+            }
+            table {
+              width: 100% !important;
+              border-collapse: collapse !important;
+              background: var(--rl-panel) !important;
+              border-radius: 12px !important;
+              overflow: hidden !important;
+            }
+            th, td {
+              border-color: var(--rl-border) !important;
+              color: var(--rl-text) !important;
+              padding: 8px 10px !important;
+            }
+            pre, code {
+              background: var(--rl-panel2) !important;
+              color: var(--rl-text) !important;
+              border-radius: 8px !important;
+            }
+            #rl-back-dash {
+              position: fixed !important;
+              right: 16px !important;
+              bottom: 18px !important;
+              z-index: 2147483647 !important;
+              background: var(--rl-accent) !important;
+              color: #FFFFFF !important;
+              border: 1px solid rgba(255,255,255,0.22) !important;
+              border-radius: 999px !important;
+              padding: 11px 18px !important;
+              font-size: 14px !important;
+              font-weight: 700 !important;
+              box-shadow: 0 8px 24px rgba(0,0,0,0.32) !important;
+            }
+        """.trimIndent()
+    }
+
     private fun isLocalHost(host: String): Boolean {
-        if (host == "127.0.0.1" || host == "localhost" || host.endsWith(".local")) return true
+        if (host == "127.0.0.1" || host == "localhost") return true
+        return isLanEspHost(host)
+    }
+
+    private fun isLanEspHost(host: String): Boolean {
+        if (host.endsWith(".local")) return true
         if (host.startsWith("192.168.") || host.startsWith("10.")) return true
         if (host.startsWith("172.")) {
             val second = host.split(".").getOrNull(1)?.toIntOrNull() ?: return false
@@ -243,6 +434,118 @@ class MainActivity : AppCompatActivity() {
     }
 
     inner class AndroidBridge(private val ctx: Context) {
+
+        @JavascriptInterface
+        fun isApk(): Boolean = true
+
+        @JavascriptInterface
+        fun getEspPrefs(): String {
+            val obj = JSONObject().apply {
+                put("user", prefs.getString("espUser", "") ?: "")
+                put("hasPass", !prefs.getString("espPass", "").isNullOrEmpty())
+                put("lanDirect", prefs.getBoolean("lanDirect", true))
+                put("theme", prefs.getString("theme", "atelier") ?: "atelier")
+            }
+            return obj.toString()
+        }
+
+        @JavascriptInterface
+        fun saveEspPrefs(user: String, pass: String, lanDirect: Boolean) {
+            val ed = prefs.edit()
+            ed.putString("espUser", user.trim())
+            if (pass.isNotEmpty()) {
+                ed.putString("espPass", pass)
+            }
+            ed.putBoolean("lanDirect", lanDirect)
+            ed.apply()
+            authAttempts.clear()
+        }
+
+        @JavascriptInterface
+        fun clearEspPass() {
+            prefs.edit().remove("espPass").apply()
+            authAttempts.clear()
+        }
+
+        @JavascriptInterface
+        fun setTheme(theme: String) {
+            val t = theme.trim().lowercase().ifEmpty { "atelier" }
+            prefs.edit().putString("theme", t).apply()
+            applyNativeThemeColors(t)
+        }
+
+        @JavascriptInterface
+        fun openEspPage(url: String) {
+            val clean = url.trim()
+            if (clean.startsWith("http://") || clean.startsWith("https://")) {
+                runOnUiThread {
+                    webView.loadUrl(clean)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun goHome() {
+            runOnUiThread {
+                if (homeUrl.isNotEmpty()) {
+                    webView.loadUrl(homeUrl)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun lanRequest(urlStr: String, method: String, formBody: String): String {
+            val t0 = System.currentTimeMillis()
+            val out = JSONObject()
+            try {
+                val u = URL(urlStr)
+                val host = u.host.orEmpty().lowercase()
+                if (!isLanEspHost(host)) {
+                    out.put("ok", false)
+                    out.put("error", "Not a LAN host")
+                    return out.toString()
+                }
+                val conn = (u.openConnection() as HttpURLConnection).apply {
+                    requestMethod = method.uppercase()
+                    connectTimeout = 3500
+                    readTimeout = 6000
+                    instanceFollowRedirects = true
+                    useCaches = false
+                    val user = prefs.getString("espUser", "").orEmpty()
+                    val pass = prefs.getString("espPass", "").orEmpty()
+                    if (user.isNotEmpty() || pass.isNotEmpty()) {
+                        val creds = "$user:$pass"
+                        val b64 = Base64.encodeToString(creds.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                        setRequestProperty("Authorization", "Basic $b64")
+                    }
+                    if (requestMethod == "POST") {
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+                    }
+                }
+                if (conn.requestMethod == "POST") {
+                    conn.outputStream.use { os ->
+                        os.write(formBody.toByteArray(Charsets.UTF_8))
+                        os.flush()
+                    }
+                }
+                val code = conn.responseCode
+                val stream = if (code in 200..399) conn.inputStream else conn.errorStream
+                val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+                conn.disconnect()
+                out.put("ok", code in 200..299)
+                out.put("status", code)
+                out.put("ms", System.currentTimeMillis() - t0)
+                out.put("body", body.take(2000))
+            } catch (e: Exception) {
+                out.put("ok", false)
+                out.put("status", 0)
+                out.put("ms", System.currentTimeMillis() - t0)
+                out.put("error", e.message ?: "LAN request failed")
+            }
+            return out.toString()
+        }
+
         @JavascriptInterface
         fun saveBase64File(filename: String, mimeType: String, base64Data: String) {
             try {

@@ -156,45 +156,82 @@
   // "t" for now — that's a legitimate follow-up optimization once "t" is
   // universal across the dataset, but re-fetching a growing window is the
   // lower-risk change today.
+  let olderFetchPromise = null;
+  let oldestFetchedCursorSec = null;
+
+  function findOldestAbsoluteKeySec(){
+    let minKey = Infinity;
+    for (const k of entriesByKey.keys()){
+      if (isAbsoluteKey(k) && k < minKey) minKey = k;
+    }
+    return Number.isFinite(minKey) ? minKey : null;
+  }
+
   async function fetchOlderPage(){
-    if (noMoreHistory || isFetchingOlder) return false;
+    if (noMoreHistory) return false;
+    if (olderFetchPromise) return olderFetchPromise;
     const host = getHost();
     if (!host) return false;
 
-    const nextLimit = Math.min(currentFetchLimit * 2, MAX_FETCH_LIMIT);
-    if (nextLimit === currentFetchLimit){ noMoreHistory = true; return false; }
+    olderFetchPromise = (async () => {
+      isFetchingOlder = true;
+      setLoadingOlder(true);
+      try{
+        const prevCount = entriesByKey.size;
+        const oldestKeySec = findOldestAbsoluteKeySec();
+        const cursorBase = (oldestFetchedCursorSec !== null && oldestKeySec !== null)
+          ? Math.min(oldestFetchedCursorSec, oldestKeySec)
+          : (oldestKeySec !== null ? oldestKeySec : oldestFetchedCursorSec);
 
-    isFetchingOlder = true;
-    setLoadingOlder(true);
-    try{
-      const prevCount = entriesByKey.size;
-      const { data, limitUsed } = await fetchReadingsPage(host, nextLimit);
-      const fetched = parseEntries(data);
-      fetched.forEach(e => { if (!entriesByKey.has(e.key)) entriesByKey.set(e.key, e); });
-      invalidateSorted();
-      currentFetchLimit = Math.max(nextLimit, limitUsed);
-
-      // anchorEpoch() handles both cases on its own: absolute (RTC) keys
-      // always resolve to a real epochMs regardless of anchor state, and
-      // relative keys correctly resolve to null (unrecoverable) if no
-      // relative anchor has been set yet — no need to gate this on
-      // anchorNewestKey anymore.
-      getSorted().forEach(e => {
-        if (e.epochMs === undefined){
-          e.epochMs = anchorEpoch(e.key);
-          if (e.epochMs === null) staleFromPriorBoot++;
+        let fetched = [];
+        if (cursorBase !== null && cursorBase > ABSOLUTE_EPOCH_THRESHOLD_S + 1){
+          const beforeSec = cursorBase - 1;
+          const { data } = await fetchReadingsOlderThan(host, beforeSec, OLDER_PAGE_SIZE);
+          fetched = parseEntries(data);
+          // Track cursor progression from all absolute keys returned in this page
+          let pageMinAbs = Infinity;
+          for (const e of fetched){
+            if (isAbsoluteKey(e.key) && e.key < pageMinAbs) pageMinAbs = e.key;
+            if (!entriesByKey.has(e.key)) entriesByKey.set(e.key, e);
+          }
+          invalidateSorted();
+          if (Number.isFinite(pageMinAbs) && pageMinAbs < cursorBase){
+            oldestFetchedCursorSec = pageMinAbs;
+          } else {
+            // Truly no older absolute readings exist before cursorBase
+            noMoreHistory = true;
+          }
+        } else {
+          // Legacy fallback when no absolute RTC keys exist yet
+          const nextLimit = Math.min(currentFetchLimit * 2, MAX_FETCH_LIMIT);
+          if (nextLimit === currentFetchLimit){ noMoreHistory = true; return false; }
+          const { data, limitUsed } = await fetchReadingsPage(host, nextLimit);
+          fetched = parseEntries(data);
+          fetched.forEach(e => { if (!entriesByKey.has(e.key)) entriesByKey.set(e.key, e); });
+          invalidateSorted();
+          currentFetchLimit = Math.max(nextLimit, limitUsed);
+          if (entriesByKey.size === prevCount) noMoreHistory = true;
         }
-      });
-      const gained = entriesByKey.size - prevCount;
-      if (gained === 0) noMoreHistory = true;
-      return gained > 0;
-    } catch(err){
-      console.error('older page fetch failed', err);
-      return false;
-    } finally{
-      isFetchingOlder = false;
-      setLoadingOlder(false);
-    }
+
+        getSorted().forEach(e => {
+          if (e.epochMs === undefined){
+            e.epochMs = anchorEpoch(e.key);
+            if (e.epochMs === null) staleFromPriorBoot++;
+          }
+        });
+        const gained = entriesByKey.size - prevCount;
+        return gained > 0;
+      } catch(err){
+        console.error('older page fetch failed', err);
+        return false;
+      } finally{
+        isFetchingOlder = false;
+        olderFetchPromise = null;
+        setLoadingOlder(false);
+      }
+    })();
+
+    return olderFetchPromise;
   }
 
   function setLoadingOlder(on){
@@ -279,12 +316,19 @@
     else cutoff = -Infinity; // 'all'
 
     let guard = 0;
-    while (!noMoreHistory && guard < 25){
+    while (!noMoreHistory && guard < 40){
       const oldest = getValidSorted()[0];
       if (oldest && oldest.epochMs <= cutoff) break;
       const got = await fetchOlderPage();
       guard++;
       if (!got) break;
+      // Progressive redraw so the user sees earlier data streaming in on all 4 graphs
+      const curSorted = getValidSorted();
+      if (curSorted.length){
+        const curStart = Math.max(cutoff, curSorted[0].epochMs);
+        const [pStart, pEnd] = stretchToData(curSorted, curStart, now);
+        setChartDomain(pStart, pEnd, 'loading earlier readings…');
+      }
     }
 
     const sorted = getValidSorted();
@@ -1463,14 +1507,20 @@
     clearTimeout(viewChangeTimer);
     viewChangeTimer = setTimeout(async () => {
       userHasInteracted = true;
-      const min = chart.scales.x.min, max = chart.scales.x.max;
-      const sorted = getValidSorted();
-      const edgeBuffer = (max - min) * 0.15;
-      if (sorted.length && min <= sorted[0].epochMs + edgeBuffer && !noMoreHistory){
-        await fetchOlderPage();
+      const targetMin = chart.scales.x.min;
+      const targetMax = chart.scales.x.max;
+      const edgeBuffer = (targetMax - targetMin) * 0.15;
+      let guard = 0;
+      while (!noMoreHistory && guard < 12){
+        const sorted = getValidSorted();
+        if (!sorted.length || targetMin > sorted[0].epochMs + edgeBuffer) break;
+        const got = await fetchOlderPage();
+        guard++;
+        if (!got) break;
+        redrawChart(chart.scales.x.min, chart.scales.x.max);
       }
       redrawChart(chart.scales.x.min, chart.scales.x.max);
-    }, 400);
+    }, 300);
   }
 
   // ---------- weather overlay (Open-Meteo) ----------
@@ -1800,7 +1850,7 @@
     anchorNewestKey = null; anchorNowMs = null; keyScaleToMs = 1;
     staleFromPriorBoot = 0; lastKnownPowerMode = 'normal';
     sessionPeakKey = null; lastNewDataMs = null;
-    noMoreHistory = false; currentFetchLimit = PAGE_SIZE;
+    noMoreHistory = false; currentFetchLimit = PAGE_SIZE; oldestFetchedCursorSec = null;
     userHasInteracted = false; latestReadingEpoch = null;
     if (typeof stopStatusSse === 'function') stopStatusSse();
     lastFetchedStatus = null; lastKnownDeviceIp = ''; stagedPowerMode = null;
