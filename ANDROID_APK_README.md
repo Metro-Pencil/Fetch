@@ -1,3 +1,4 @@
+<!-- VERSION RULE: Bump the app version by +1 (e.g. 4.0.1 -> 4.0.2 across app-version.json, ui.js, index.html, sw.js, build.gradle.kts) on EVERY edit, even a single line or word change. -->
 # Room Logger Android APK (v4.0.0)
 
 This kit includes the native Android WebView + Home-Screen Widget app (`android_app/`) and the automatic GitHub Actions APK builder (`.github/workflows/build-apk.yml`).

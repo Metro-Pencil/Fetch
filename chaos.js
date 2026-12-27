@@ -1,3 +1,4 @@
+/* VERSION RULE: Bump the app version by +1 (e.g. 4.0.1 -> 4.0.2 across app-version.json, ui.js, index.html, sw.js, build.gradle.kts) on EVERY edit, even a single line or word change. */
 // Room Logger — Chaos Lab: Cosmetic Fault Injection, Overlay Graphs & Algorithm Accuracy Meter (v3.24.0)
 // Strictly isolated under /chaosLab/ in Firebase; NEVER modifies real /readings, /hwEvents, or /unindexed.
 (function(){

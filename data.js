@@ -1,3 +1,4 @@
+/* VERSION RULE: Bump the app version by +1 (e.g. 4.0.1 -> 4.0.2 across app-version.json, ui.js, index.html, sw.js, build.gradle.kts) on EVERY edit, even a single line or word change. */
   // ---------- constants ----------
   const PAGE_SIZE = 200;          // initial fetch size
   const MAX_FETCH_LIMIT = 50000;  // hard ceiling on how much history one session will pull in

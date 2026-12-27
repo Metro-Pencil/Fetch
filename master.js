@@ -1,3 +1,4 @@
+/* VERSION RULE: Bump the app version by +1 (e.g. 4.0.1 -> 4.0.2 across app-version.json, ui.js, index.html, sw.js, build.gradle.kts) on EVERY edit, even a single line or word change. */
 /* ============================================================================
  * master.js — Master Key Vault & Device Access Control for Room Logger (v4.0.0)
  *
@@ -411,7 +412,7 @@
       isApk,
       display: isApk ? 'Android APK' : (root.matchMedia && root.matchMedia('(display-mode: standalone)').matches ? 'Installed PWA' : 'Browser tab'),
       screen: scr.width ? scr.width + '×' + scr.height : '',
-      appVersion: root.APP_VERSION || '4.0.0',
+      appVersion: root.APP_VERSION || '4.0.1',
       summary: browser + ' · ' + os,
     };
   }

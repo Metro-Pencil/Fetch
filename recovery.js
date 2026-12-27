@@ -1,3 +1,4 @@
+/* VERSION RULE: Bump the app version by +1 (e.g. 4.0.1 -> 4.0.2 across app-version.json, ui.js, index.html, sw.js, build.gradle.kts) on EVERY edit, even a single line or word change. */
 // Room Logger — Hardware Faults Timeline & Un-Indexed Data Time-Placement Engine (v3.23.0)
 // Runs multi-signal mathematical placement (boundary continuity + slope matching +
 // 24h empirical diurnal T/H/slope cross-correlation), supports ESP32 offload & Gemini AI second opinion.

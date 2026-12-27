@@ -1,3 +1,4 @@
+# VERSION RULE: Bump the app version by +1 (e.g. 4.0.1 -> 4.0.2 across app-version.json, ui.js, index.html, sw.js, build.gradle.kts) on EVERY edit, even a single line or word change.
 # Single-repo setup: place this at .github/workflows/build.yml in your Room Logger app repo
 # alongside index.html, manifest.json, sw.js, room_logger/room_logger.ino, and room_logger/partitions.csv.
 #

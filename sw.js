@@ -1,3 +1,4 @@
+/* VERSION RULE: Bump the app version by +1 (e.g. 4.0.1 -> 4.0.2 across app-version.json, ui.js, index.html, sw.js, build.gradle.kts) on EVERY edit, even a single line or word change. */
 // Room Logger PWA service worker (v3.9.5).
 //
 // Precaches the app shell, optimized pre-blurred backdrop, and pinned-version
@@ -7,7 +8,7 @@
 // It NEVER caches live data (*.firebaseio.com, ESP32 device paths, OTA .bin,
 // or app-version.json).
 
-const SHELL_CACHE = 'room-logger-shell-v79';
+const SHELL_CACHE = 'room-logger-shell-v80';
 const RUNTIME_CACHE = 'room-logger-runtime-v2';
 
 const PRECACHE_ASSETS = [
@@ -15,16 +16,16 @@ const PRECACHE_ASSETS = [
   'index.html',
   'manifest.json',
   'bg-backdrop.jpg',
-  'base.css?v=4.0.0',
-  'themes.css?v=4.0.0',
-  'ui.js?v=4.0.0',
-  'data.js?v=4.0.0',
-  'cloud.js?v=4.0.0',
-  'charts.js?v=4.0.0',
-  'analytics.js?v=4.0.0',
-  'recovery.js?v=4.0.0',
-  'deploy.js?v=4.0.0',
-  'chaos.js?v=4.0.0',
+  'base.css?v=4.0.1',
+  'themes.css?v=4.0.1',
+  'ui.js?v=4.0.1',
+  'data.js?v=4.0.1',
+  'cloud.js?v=4.0.1',
+  'charts.js?v=4.0.1',
+  'analytics.js?v=4.0.1',
+  'recovery.js?v=4.0.1',
+  'deploy.js?v=4.0.1',
+  'chaos.js?v=4.0.1',
   'icon-192.png',
   'icon-512.png',
   'icon-maskable-512.png',

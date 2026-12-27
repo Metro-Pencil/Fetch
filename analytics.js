@@ -1,3 +1,4 @@
+/* VERSION RULE: Bump the app version by +1 (e.g. 4.0.1 -> 4.0.2 across app-version.json, ui.js, index.html, sw.js, build.gradle.kts) on EVERY edit, even a single line or word change. */
   // ---------- Air Intelligence: 7 Psychrometric & Statistical Metrics + Plain-English Advice & Visuals (v3.12.0) ----------
   const STD_PRESSURE_HPA = 1013.25;
   let lastCloudAnalytics = null;

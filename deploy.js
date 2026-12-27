@@ -1,3 +1,4 @@
+/* VERSION RULE: Bump the app version by +1 (e.g. 4.0.1 -> 4.0.2 across app-version.json, ui.js, index.html, sw.js, build.gradle.kts) on EVERY edit, even a single line or word change. */
 // Room Logger — One-Click Repo Zip Deployer & GitHub Actions Monitor (v3.24.1)
 // Features Git SHA-1 diff-only uploads, gentle concurrency (2 at a time), and 3x auto-retry with backoff.
 (function(){

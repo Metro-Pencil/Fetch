@@ -1,3 +1,8 @@
+<!-- VERSION RULE: Bump the app version by +1 (e.g. 4.0.1 -> 4.0.2 across app-version.json, ui.js, index.html, sw.js, build.gradle.kts) on EVERY edit, even a single line or word change. -->
+## v4.0.1
+- **12-Hour Widget Time**: Android home-screen widgets now display timestamps in 12-hour format (`h:mm a`, e.g. `11:22 PM`).
+- **Mandatory Version-Bump Clause**: Added a version-bump reminder header across all project source files.
+
 ## v4.0.0
 - **Master Key & Device Access Vault (`master.js`)**: Eliminates manually entering 5 separate keys/IDs across new logins. Lock all keys (Firebase RTDB host & secret, Gemini API key, GitHub repo/branch/PAT, Firmware repo/path/token, location coordinates) under one PBKDF2-SHA256 + AES-256-GCM Master Password, approve new logins from Manage Devices via end-to-end RSA-OAEP key delivery (Grant Master + All Keys or Send All Keys), export/import a single encrypted `RLMK1.` Master Setup Key, and remotely sign out or block devices. — APK Persistence, GitHub Self-Updating Web OTA, In-Place Upgrades, Download Notifications & Sharp Widget Graphs
 - **Bulletproof APK Settings Persistence**: Fixed `LocalAssetServer` port binding with `SO_REUSEADDR` + retry loop AND added a native Android `SharedPreferences` key-value mirror (`AndroidBridge.getAllNativeKv/setNativeKv/removeNativeKv`) so RTDB host/secret, GitHub repo/branch/PAT, outdoor weather coordinates, Gemini key, and all preferences survive app restarts, port changes, and updates. Wired immediate `input` + `change` persistence on all credential and coordinate fields.
