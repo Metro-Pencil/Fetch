@@ -1,9 +1,9 @@
 {
   "version": "2.5.7",
   "build": 19,
-  "commit": "51608e0",
-  "builtAt": "2026-12-22T14:40:37Z",
+  "commit": "f2dfad6",
+  "builtAt": "2026-12-27T18:00:31Z",
   "sizeBytes": 1270880,
-  "sha256": "8782e2c10b3f8b4b52b2b6d22eab3025056049ab97a29d32f32759f95cdd3777",
+  "sha256": "4441df732fc0254a8412fd4863af00496e8ab73c92bf41ceda9f22bfbc9abf30",
   "file": "firmware/c3_latest.bin"
 }
