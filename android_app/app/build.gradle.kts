@@ -11,8 +11,19 @@ android {
         applicationId = "com.roomlogger.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 3
-        versionName = "3.37.3"
+        versionCode = 40000
+        versionName = "4.0.0"
+    }
+
+    signingConfigs {
+        create("release") {
+            val envKsPath = System.getenv("ANDROID_KEYSTORE_PATH")
+            val ksFile = if (!envKsPath.isNullOrBlank()) file(envKsPath) else file("roomlogger-release.jks")
+            storeFile = ksFile
+            storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD").takeIf { !it.isNullOrBlank() } ?: "roomlogger-release-key"
+            keyAlias = System.getenv("ANDROID_KEY_ALIAS").takeIf { !it.isNullOrBlank() } ?: "roomlogger"
+            keyPassword = System.getenv("ANDROID_KEY_PASSWORD").takeIf { !it.isNullOrBlank() } ?: "roomlogger-release-key"
+        }
     }
 
     buildTypes {
@@ -21,6 +32,7 @@ android {
         }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

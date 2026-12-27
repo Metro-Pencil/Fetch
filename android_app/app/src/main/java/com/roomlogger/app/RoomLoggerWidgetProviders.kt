@@ -4,6 +4,7 @@ import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
 import java.util.concurrent.Executors
 
 abstract class BaseRoomLoggerWidgetProvider : AppWidgetProvider() {
@@ -18,18 +19,29 @@ abstract class BaseRoomLoggerWidgetProvider : AppWidgetProvider() {
         appWidgetIds: IntArray
     ) {
         WidgetDataManager.renderAllWidgets(context, refreshing = false)
-        triggerAsyncFetch(context, showRefreshing = false)
+        triggerAsyncFetch(context)
+    }
+
+    override fun onAppWidgetOptionsChanged(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetId: Int,
+        newOptions: Bundle
+    ) {
+        super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
+        // Re-render at exact resized dimensions so sparkline graph stays razor-sharp
+        WidgetDataManager.renderAllWidgets(context, refreshing = false)
     }
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         if (intent.action == WidgetDataManager.ACTION_REFRESH_WIDGETS) {
             WidgetDataManager.renderAllWidgets(context, refreshing = true)
-            triggerAsyncFetch(context, showRefreshing = true)
+            triggerAsyncFetch(context)
         }
     }
 
-    private fun triggerAsyncFetch(context: Context, showRefreshing: Boolean) {
+    private fun triggerAsyncFetch(context: Context) {
         val pending = goAsync()
         val appCtx = context.applicationContext
         widgetExecutor.execute {

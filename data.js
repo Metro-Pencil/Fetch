@@ -326,7 +326,14 @@
   function saveFbAuthSecret(){
     const el = document.getElementById('fb-auth-secret');
     if (!el) return;
-    try { localStorage.setItem(FB_AUTH_LS, el.value.trim()); } catch(e) {}
+    const val = el.value.trim();
+    try {
+      if (val) localStorage.setItem(FB_AUTH_LS, val);
+      else localStorage.removeItem(FB_AUTH_LS);
+    } catch(e) {}
+    if (typeof syncAndroidWidgets === 'function') {
+      try { syncAndroidWidgets(typeof lastFetchedStatus !== 'undefined' ? lastFetchedStatus : null); } catch(_) {}
+    }
   }
 
   function getFbAuthParam(){
@@ -696,11 +703,14 @@
 
   function exportAnomalyVault(){
     const blob = new Blob([JSON.stringify(Object.values(anomalyVault), null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = 'room-logger-spike-vault.json';
+    document.body.appendChild(a);
     a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
   }
 
   function clearResolvedVault(){

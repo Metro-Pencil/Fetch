@@ -2,9 +2,11 @@ package com.roomlogger.app
 
 import android.content.res.AssetManager
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
@@ -12,13 +14,15 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Lightweight local HTTP server serving bundled assets/www/ over http://127.0.0.1:<port>.
- * Running on plain HTTP loopback eliminates HTTPS Mixed Content and Private Network Access
- * blocks when the dashboard communicates with local LAN ESP32 / ESP32-C3 devices, while
- * keeping localStorage, fetch(), SSE, and Firebase HTTPS requests working normally.
+ * Lightweight local HTTP server serving OTA-updated web files (filesDir/ota_web/)
+ * with automatic fallback to bundled assets/www/ over http://127.0.0.1:48321.
+ *
+ * Uses SO_REUSEADDR + retry binding so the port stays constant across rapid app
+ * restarts, preserving WebView localStorage origin stability.
  */
 class LocalAssetServer(
     private val assets: AssetManager,
+    private val otaDir: File? = null,
     preferredPort: Int = 48321
 ) {
     private val running = AtomicBoolean(false)
@@ -30,10 +34,25 @@ class LocalAssetServer(
 
     init {
         val loopback = InetAddress.getByName("127.0.0.1")
-        serverSocket = try {
-            ServerSocket(preferredPort, 32, loopback)
-        } catch (_: Exception) {
-            ServerSocket(0, 32, loopback)
+        var bound: ServerSocket? = null
+        for (attempt in 0 until 6) {
+            try {
+                val ss = ServerSocket()
+                ss.reuseAddress = true
+                ss.bind(InetSocketAddress(loopback, preferredPort), 32)
+                bound = ss
+                break
+            } catch (_: Exception) {
+                try {
+                    Thread.sleep(40L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+        serverSocket = bound ?: ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress(loopback, 0), 32)
         }
     }
 
@@ -61,6 +80,24 @@ class LocalAssetServer(
         executor.shutdownNow()
     }
 
+    private fun readOtaBytes(cleanRel: String): ByteArray? {
+        val dir = otaDir ?: return null
+        if (!dir.isDirectory) return null
+        return try {
+            val baseCanonical = dir.canonicalPath
+            val target = File(dir, cleanRel)
+            val targetCanonical = target.canonicalPath
+            if (!targetCanonical.startsWith(baseCanonical + File.separator)) return null
+            if (target.isFile && target.canRead() && target.length() > 0L) {
+                target.readBytes()
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun handleClient(socket: Socket) {
         socket.use { s ->
             s.soTimeout = 10_000
@@ -82,14 +119,14 @@ class LocalAssetServer(
             }
 
             val cleanRel = decoded.trimStart('/').ifEmpty { "index.html" }
-            if (cleanRel.contains("..")) {
+            if (cleanRel.contains("..") || cleanRel.contains("\\")) {
                 writeStatus(s.getOutputStream(), "403 Forbidden", "Forbidden")
                 return
             }
 
-            val assetPath = "www/$cleanRel"
-            val bytes = try {
-                assets.open(assetPath).use { it.readBytes() }
+            // Prefer OTA-updated web file from internal storage, fallback to bundled APK asset
+            val bytes = readOtaBytes(cleanRel) ?: try {
+                assets.open("www/$cleanRel").use { it.readBytes() }
             } catch (_: Exception) {
                 null
             }

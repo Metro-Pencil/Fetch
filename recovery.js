@@ -1292,7 +1292,7 @@ window.hwEventsList = [];
       document.body.appendChild(a);
       a.click();
       a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      setTimeout(() => URL.revokeObjectURL(url), 8000);
       if (typeof showToast === 'function') showToast('Downloaded detailed diagnostics JSON');
     } catch(err) {
       if (typeof showToast === 'function') showToast('Export failed: ' + err.message);
@@ -1623,7 +1623,7 @@ window.hwEventsList = [];
       document.body.appendChild(a);
       a.click();
       a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      setTimeout(() => URL.revokeObjectURL(url), 15000);
       if (typeof showToast === 'function') showToast('Downloaded full Firebase backup (' + (blob.size / 1024).toFixed(1) + ' KB)');
     } catch(err){
       if (typeof showToast === 'function') showToast('Full backup failed: ' + err.message);

@@ -1964,15 +1964,29 @@
     window._espFwLatestBuild = latestBuild;
   }
 
+  function getGithubRawBase(){
+    let repo = 'metro-pencil/Fetch';
+    let branch = 'main';
+    try {
+      const rEl = document.getElementById('gh-repo-input');
+      const bEl = document.getElementById('gh-branch-input');
+      repo = (rEl && rEl.value.trim()) || localStorage.getItem('rl_gh_repo_v1') || repo;
+      branch = (bEl && bEl.value.trim()) || localStorage.getItem('rl_gh_branch_v1') || branch;
+    } catch(_) {}
+    return 'https://raw.githubusercontent.com/' + repo + '/' + branch + '/';
+  }
+
   async function fetchFirmwareInfo(){
     const metaEl = document.getElementById('ota-meta');
+    const inApk = !!(window.AndroidBridge && window.AndroidBridge.isApk && window.AndroidBridge.isApk()) || window.location.hostname === '127.0.0.1';
     try{
-      const verUrl = new URL('firmware/version.json', window.location.href).href + '?_=' + Date.now();
+      const base = inApk ? getGithubRawBase() : window.location.href;
+      const verUrl = new URL('firmware/version.json', base).href + '?_=' + Date.now();
       const res = await fetch(verUrl, { cache: 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const info = await res.json();
       latestFwInfo = info;
-      latestBinUrl = new URL(info.file || 'firmware/latest.bin', window.location.href).href;
+      latestBinUrl = new URL(info.file || 'firmware/latest.bin', base).href;
       renderFirmwareSyncState();
       if (lastFetchedStatus && typeof renderMinimalSummaries === 'function') renderMinimalSummaries(lastFetchedStatus);
     } catch(err){
@@ -2081,23 +2095,42 @@
     if (pop) pop.classList.remove('show');
   }
 
+  window.__onApkOtaStatus = function(jsonStr){
+    try {
+      const res = JSON.parse(jsonStr || '{}');
+      const metaEl = document.getElementById('app-ver-meta');
+      const popEl = document.getElementById('update-popup');
+      if (metaEl && res.message) {
+        metaEl.innerHTML = 'Running <b>v' + escapeHtml(APP_VERSION) + '</b> · ' + escapeHtml(res.message);
+      }
+      if (res.status === 'up_to_date' && popEl) popEl.classList.remove('show');
+    } catch(_) {}
+  };
+
   async function checkAppUpdate(manual){
     const metaEl = document.getElementById('app-ver-meta');
     const popEl = document.getElementById('update-popup');
     const popText = document.getElementById('update-popup-text');
-    if (manual && metaEl) metaEl.textContent = 'Checking for app updates…';
+    const hasNativeOta = !!(window.AndroidBridge && typeof window.AndroidBridge.checkOtaUpdate === 'function');
+    if (manual && metaEl) metaEl.textContent = hasNativeOta ? 'Checking GitHub for OTA dashboard updates…' : 'Checking for app updates…';
+    if (manual && hasNativeOta){
+      try { window.AndroidBridge.checkOtaUpdate(false); return; } catch(_) {}
+    }
     try{
-      const url = new URL('app-version.json', window.location.href).href + '?_=' + Date.now();
+      const base = hasNativeOta ? getGithubRawBase() : window.location.href;
+      const url = new URL('app-version.json', base).href + '?_=' + Date.now();
       const res = await fetch(url, { cache: 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const data = await res.json();
       const remoteVer = String(data.version || '').replace(/^v/i, '');
       if (remoteVer && compareSemver(remoteVer, APP_VERSION) > 0){
         if (metaEl) metaEl.innerHTML = 'Running <b>v' + escapeHtml(APP_VERSION) + '</b> · <span class="status-pill warn" style="margin-left:0;">Update v' + escapeHtml(remoteVer) + ' available</span>';
-        if (popText) popText.textContent = 'Update available: v' + remoteVer + ' (currently v' + APP_VERSION + '). Tap Refresh to update.';
+        if (popText) popText.textContent = hasNativeOta
+          ? ('GitHub update v' + remoteVer + ' available (currently v' + APP_VERSION + '). Tap Refresh to self-update.')
+          : ('Update available: v' + remoteVer + ' (currently v' + APP_VERSION + '). Tap Refresh to update.');
         if (popEl) popEl.classList.add('show');
       } else {
-        if (metaEl) metaEl.innerHTML = 'Running <b>v' + escapeHtml(APP_VERSION) + '</b> · up to date';
+        if (metaEl) metaEl.innerHTML = 'Running <b>v' + escapeHtml(APP_VERSION) + '</b> · up to date' + (hasNativeOta ? ' (GitHub OTA active)' : '');
         if (popEl) popEl.classList.remove('show');
       }
     } catch(err){
@@ -2107,6 +2140,15 @@
 
   async function forceUpdateApp(){
     const metaEl = document.getElementById('app-ver-meta');
+    if (window.AndroidBridge && typeof window.AndroidBridge.checkOtaUpdate === 'function'){
+      if (metaEl) metaEl.textContent = 'Pulling latest dashboard files from GitHub…';
+      try {
+        window.AndroidBridge.checkOtaUpdate(true);
+        return;
+      } catch(e) {
+        console.warn('Native OTA update fallback:', e);
+      }
+    }
     if (metaEl) metaEl.textContent = 'Clearing app cache and reloading…';
     try{
       if ('serviceWorker' in navigator){
@@ -2153,9 +2195,11 @@
     if (saved !== null) document.getElementById(id).value = saved;
   }
   function wirePersistence(id){
-    document.getElementById(id).addEventListener('change', function(){
-      saveSetting(id, this.value);
-    });
+    const el = document.getElementById(id);
+    if (!el) return;
+    const save = function(){ saveSetting(id, this.value); };
+    el.addEventListener('input', save);
+    el.addEventListener('change', save);
   }
   ['fb-host', 'range-select', 'weather-loc', 'refresh-secs', 'gh-fw-repo', 'gh-fw-path', 'gh-fw-token'].forEach(function(id){
     restoreField(id);
@@ -2213,11 +2257,15 @@
 // ---------- Service Worker registration ----------
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
+      if (window.AndroidBridge && window.AndroidBridge.isApk && window.AndroidBridge.isApk()) {
+        // Inside the Android APK, LocalAssetServer already serves files locally with GitHub OTA overlay.
+        // Unregister any old SW so it never shadows fresh OTA files.
+        navigator.serviceWorker.getRegistrations()
+          .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+          .catch(() => {});
+        return;
+      }
       navigator.serviceWorker.register('sw.js').catch((err) => {
-        // Most likely cause: served over plain HTTP (or file://), where
-        // service workers are refused outright. Non-fatal either way --
-        // the dashboard works the same without one, just without the
-        // installable/offline-shell extras.
         console.warn('Service worker registration failed:', err);
       });
     });

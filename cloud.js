@@ -207,7 +207,9 @@
     try {
       const host = (typeof getHost === 'function') ? (getHost() || '') : '';
       let auth = '';
-      try { auth = localStorage.getItem('rl_fb_auth_secret') || ''; } catch(_) {}
+      const authEl = document.getElementById('fb-auth-secret');
+      if (authEl && authEl.value.trim()) auth = authEl.value.trim();
+      else { try { auth = localStorage.getItem('rl_fb_auth_secret') || ''; } catch(_) {} }
       const dht = status && status.health && status.health.dht ? status.health.dht : null;
       const batt = status && status.battery ? status.battery : null;
       const sorted = (typeof getValidSorted === 'function') ? getValidSorted() : [];
@@ -216,31 +218,43 @@
         : (lastPt && Number.isFinite(Number(lastPt.temp)) ? Number(lastPt.temp) : null);
       const hum = (dht && Number.isFinite(Number(dht.hum))) ? Number(dht.hum)
         : (lastPt && Number.isFinite(Number(lastPt.hum)) ? Number(lastPt.hum) : null);
-      const moldEl = document.getElementById('hero-mold') || document.getElementById('mold-level');
-      const moldTxt = moldEl ? (moldEl.textContent || '').trim() : '';
+      const feelsLike = (temp !== null && hum !== null && typeof calcHeatIndexC === 'function')
+        ? calcHeatIndexC(temp, hum)
+        : temp;
+      const moldChip = document.querySelector('#hero-intel-strip .intel-chip[data-topic="mold"]');
+      const rawMold = moldChip ? (moldChip.textContent || '').replace(/^Mold:\s*/i, '').replace(/^Mold\s*/i, '').trim() : '';
+      const moldTxt = (rawMold && rawMold !== '—' && rawMold.length <= 14) ? rawMold : '';
       const spark = [];
       if (Array.isArray(sorted) && sorted.length >= 2) {
-        const nowSec = Math.floor(Date.now() / 1000);
-        const cutoff = nowSec - 86400;
-        const recent = sorted.filter(r => r && Number(r.t) >= cutoff);
+        const cutoffMs = Date.now() - 86400 * 1000;
+        const recent = sorted.filter(r => r && Number.isFinite(Number(r.epochMs)) && Number(r.epochMs) >= cutoffMs);
         const src = recent.length >= 2 ? recent : sorted.slice(-48);
-        const step = Math.max(1, Math.floor(src.length / 24));
+        const targetPts = 36;
+        const step = Math.max(1, Math.floor(src.length / targetPts));
         for (let i = 0; i < src.length; i += step) {
           const r = src[i];
           if (r && Number.isFinite(Number(r.temp))) {
             spark.push({ t: Number(r.temp), h: Number.isFinite(Number(r.hum)) ? Number(r.hum) : null });
           }
         }
+        const tail = src[src.length - 1];
+        if (tail && Number.isFinite(Number(tail.temp)) && spark.length) {
+          const lastSpark = spark[spark.length - 1];
+          if (lastSpark.t !== Number(tail.temp)) {
+            spark.push({ t: Number(tail.temp), h: Number.isFinite(Number(tail.hum)) ? Number(tail.hum) : null });
+          }
+        }
       }
+      const lastPtEpochSec = (lastPt && Number.isFinite(Number(lastPt.epochMs))) ? Math.floor(Number(lastPt.epochMs) / 1000) : 0;
       const snap = {
         temp,
         hum,
-        feelsLike: temp,
-        moldLevel: moldTxt && moldTxt.length <= 14 ? moldTxt : '',
+        feelsLike,
+        moldLevel: moldTxt,
         battPct: batt && Number.isFinite(Number(batt.pct)) ? Number(batt.pct) : null,
         battV: batt && Number.isFinite(Number(batt.v)) ? Number(batt.v) : null,
         wallOn: !!(batt && batt.wallOn),
-        lastSeen: Number(status && status.lastSeen) || (lastPt ? Number(lastPt.t) : 0),
+        lastSeen: Number(status && status.lastSeen) || lastPtEpochSec,
         ssid: (status && status.ssid) || '',
         powerMode: (status && status.powerMode) || 'normal',
         spark
@@ -746,11 +760,14 @@
       history: (cmdHistory || []).map(scrubJob)
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = 'room-logger-command-history.json';
+    document.body.appendChild(a);
     a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
   }
 
   function clearCmdHistory(){
@@ -1515,7 +1532,7 @@
   document.addEventListener('DOMContentLoaded', initApkLanUi);
 
   function sendCloudCommand(payloadObj, waitingMsg, slotKey, forceNow){
-    // v3.37.3 non-blocking APK Direct LAN fast-path: skip Firebase round-trip when on home Wi-Fi
+    // v3.37.2 non-blocking APK Direct LAN fast-path: skip Firebase round-trip when on home Wi-Fi
     if (!payloadObj || !payloadObj._skipLan){
       const ip = (typeof lastKnownDeviceIp === 'string' && lastKnownDeviceIp) ? lastKnownDeviceIp : '';
       const p = isApkBridge() ? apkGetPrefsSafe() : null;

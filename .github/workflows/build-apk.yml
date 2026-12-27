@@ -39,7 +39,7 @@ jobs:
       - name: Sync latest web dashboard into Android assets
         run: |
           mkdir -p android_app/app/src/main/assets/www
-          for f in index.html base.css themes.css analytics.js chaos.js charts.js cloud.js data.js deploy.js recovery.js ui.js sw.js app-version.json manifest.json bg-backdrop.jpg favicon-48.png apple-touch-icon.png icon-192.png icon-512.png icon-maskable-512.png; do
+          for f in index.html base.css themes.css analytics.js chaos.js charts.js cloud.js data.js deploy.js master.js recovery.js ui.js sw.js app-version.json manifest.json bg-backdrop.jpg favicon-48.png apple-touch-icon.png icon-192.png icon-512.png icon-maskable-512.png; do
             if [ -f "$f" ]; then
               cp "$f" android_app/app/src/main/assets/www/
             fi
@@ -134,30 +134,53 @@ jobs:
           python3 - << 'PY'
           import json, os, re
           from pathlib import Path
-          ver = json.loads(Path("app-version.json").read_text(encoding="utf-8")).get("version", "3.36.1")
+          ver = json.loads(Path("app-version.json").read_text(encoding="utf-8")).get("version", "4.0.0")
+          parts = [int(x) for x in re.findall(r'\d+', ver)[:3]]
+          while len(parts) < 3:
+              parts.append(0)
           run_num = int(os.environ.get("RUN_NUM", "1") or "1")
+          # Monotonic versionCode: e.g. 4.0.0 + run 12 -> 4000012 (always increases for in-place Android upgrades)
+          ver_code = parts[0] * 10000000 + parts[1] * 100000 + parts[2] * 1000 + (run_num % 1000)
           gradle_path = Path("android_app/app/build.gradle.kts")
           txt = gradle_path.read_text(encoding="utf-8")
           txt = re.sub(r'versionName\s*=\s*"[^"]*"', f'versionName = "{ver}"', txt)
-          txt = re.sub(r'versionCode\s*=\s*\d+', f'versionCode = {run_num}', txt)
+          txt = re.sub(r'versionCode\s*=\s*\d+', f'versionCode = {ver_code}', txt)
           gradle_path.write_text(txt, encoding="utf-8")
-          print(f"Synced Gradle versionName={ver!r}, versionCode={run_num}")
+          print(f"Synced Gradle versionName={ver!r}, versionCode={ver_code}")
           PY
           grep -n 'versionName\|versionCode' android_app/app/build.gradle.kts
+
+      - name: Prepare persistent release keystore (optional GitHub Secret override)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android_app/app/roomlogger-release.jks
+            echo "Decoded signing keystore from GitHub Secret ANDROID_KEYSTORE_BASE64."
+          elif [ -f android_app/app/roomlogger-release.jks ]; then
+            echo "Using repository release keystore android_app/app/roomlogger-release.jks for consistent in-place APK upgrades."
+          else
+            echo "::error::Missing android_app/app/roomlogger-release.jks"
+            exit 1
+          fi
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Build installable APK
+      - name: Build consistently signed release APK
         working-directory: android_app
-        run: gradle assembleDebug --no-daemon
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon
 
       - name: Prepare RoomLogger.apk
         run: |
           mkdir -p apk_out
-          cp android_app/app/build/outputs/apk/debug/app-debug.apk apk_out/RoomLogger.apk
+          cp android_app/app/build/outputs/apk/release/app-release.apk apk_out/RoomLogger.apk
           ls -lh apk_out/RoomLogger.apk
 
       - name: Upload RoomLogger.apk workflow artifact

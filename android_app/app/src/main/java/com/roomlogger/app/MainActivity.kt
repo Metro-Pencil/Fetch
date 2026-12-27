@@ -1,11 +1,18 @@
 package com.roomlogger.app
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.DownloadManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -27,27 +34,48 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : AppCompatActivity() {
+
+    companion object {
+        const val WEB_KV_PREFS = "room_logger_web_kv"
+        private const val DOWNLOAD_CHANNEL_ID = "room_logger_downloads"
+        private val notifIdSeq = AtomicInteger(5000)
+    }
 
     private lateinit var webView: WebView
     private var assetServer: LocalAssetServer? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var homeUrl: String = ""
     private val authAttempts = ConcurrentHashMap<String, Int>()
+    private val trackedDownloads = ConcurrentHashMap<Long, String>()
     private val lanExecutor = Executors.newCachedThreadPool()
+    private val bgExecutor = Executors.newSingleThreadExecutor()
+    private var downloadReceiverRegistered = false
 
     private val prefs by lazy {
         getSharedPreferences("room_logger_apk", Context.MODE_PRIVATE)
     }
+
+    private val webKvPrefs by lazy {
+        getSharedPreferences(WEB_KV_PREFS, Context.MODE_PRIVATE)
+    }
+
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -70,15 +98,64 @@ class MainActivity : AppCompatActivity() {
         callback.onReceiveValue(uris)
     }
 
+    private val downloadCompleteReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
+            val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+            if (id == -1L) return
+            val trackedName = trackedDownloads.remove(id) ?: return
+            try {
+                val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                val cursor = dm.query(DownloadManager.Query().setFilterById(id))
+                cursor?.use { c ->
+                    if (c.moveToFirst()) {
+                        val statusIdx = c.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                        val titleIdx = c.getColumnIndex(DownloadManager.COLUMN_TITLE)
+                        val bytesIdx = c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                        val status = if (statusIdx >= 0) c.getInt(statusIdx) else DownloadManager.STATUS_FAILED
+                        val title = if (titleIdx >= 0) c.getString(titleIdx) ?: trackedName else trackedName
+                        val totalBytes = if (bytesIdx >= 0) c.getLong(bytesIdx) else -1L
+                        val uri = try { dm.getUriForDownloadedFile(id) } catch (_: Exception) { null }
+                        if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                            val sizeStr = if (totalBytes > 0) " (${formatBytes(totalBytes)})" else ""
+                            showDownloadNotification(
+                                title = "Download complete",
+                                body = "Saved $title$sizeStr to Downloads",
+                                fileUri = uri,
+                                mimeType = dm.getMimeTypeForDownloadedFile(id)
+                            )
+                            Toast.makeText(this@MainActivity, "Downloaded $title$sizeStr", Toast.LENGTH_LONG).show()
+                        } else {
+                            showDownloadNotification(
+                                title = "Download failed",
+                                body = "Could not download $title",
+                                fileUri = null,
+                                mimeType = null
+                            )
+                            Toast.makeText(this@MainActivity, "Download failed: $title", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        assetServer = LocalAssetServer(assets).also { it.start() }
+        ensureDownloadNotificationChannel()
+        requestNotificationPermissionIfNeeded()
+
+        // Reconcile any previously downloaded OTA web files against bundled APK version
+        WebOtaManager.reconcileWithBundledApk(this)
+
+        assetServer = LocalAssetServer(assets, WebOtaManager.getOtaDir(this)).also { it.start() }
         homeUrl = "http://127.0.0.1:${assetServer!!.port}/index.html"
 
         webView = WebView(this)
-        applyNativeThemeColors(prefs.getString("theme", "atelier") ?: "atelier")
+        applyNativeThemeColors(prefs.getString("theme", "kinetic") ?: "kinetic")
         setContentView(webView)
 
         CookieManager.getInstance().setAcceptCookie(true)
@@ -100,6 +177,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView.addJavascriptInterface(AndroidBridge(this), "AndroidBridge")
+
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                downloadCompleteReceiver,
+                IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+                ContextCompat.RECEIVER_EXPORTED
+            )
+            downloadReceiverRegistered = true
+        } catch (_: Exception) {
+        }
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
@@ -171,27 +259,57 @@ class MainActivity : AppCompatActivity() {
                     authAttempts.remove(host)
                 }
 
-                // Always inject blob download hook
+                // Always inject blob + data URL download hook (covers both attached AND detached <a>.click())
                 val blobJs = """
                     (function() {
                       if (window.__rlAndroidHooked) return;
                       window.__rlAndroidHooked = true;
                       window.__rlDownloadBlob = function(blobUrl, filename, mime) {
+                        var safeName = filename || 'room-logger-export.json';
+                        if (blobUrl.indexOf('data:') === 0) {
+                          var comma = blobUrl.indexOf(',');
+                          if (comma >= 0) {
+                            var meta = blobUrl.slice(5, comma);
+                            var detectedMime = mime || meta.split(';')[0] || 'application/octet-stream';
+                            var payload = blobUrl.slice(comma + 1);
+                            var b64 = meta.indexOf(';base64') >= 0 ? payload : btoa(unescape(encodeURIComponent(decodeURIComponent(payload))));
+                            AndroidBridge.saveBase64File(safeName, detectedMime, b64);
+                          }
+                          return;
+                        }
                         fetch(blobUrl).then(function(r) { return r.blob(); }).then(function(b) {
                           var reader = new FileReader();
                           reader.onloadend = function() {
                             var res = reader.result || '';
                             var b64 = res.indexOf(',') >= 0 ? res.split(',')[1] : res;
-                            AndroidBridge.saveBase64File(filename || 'room-logger-export.json', mime || b.type || 'application/octet-stream', b64);
+                            AndroidBridge.saveBase64File(safeName, mime || b.type || 'application/octet-stream', b64);
+                          };
+                          reader.onerror = function() {
+                            AndroidBridge.notifyDownloadError(safeName, 'Failed to read file data');
                           };
                           reader.readAsDataURL(b);
-                        }).catch(function(e) { console.error('Blob download failed', e); });
+                        }).catch(function(e) {
+                          console.error('Blob download failed', e);
+                          AndroidBridge.notifyDownloadError(safeName, (e && e.message) ? e.message : 'Blob fetch failed');
+                        });
+                      };
+                      var origClick = HTMLAnchorElement.prototype.click;
+                      HTMLAnchorElement.prototype.click = function() {
+                        try {
+                          var href = this.getAttribute('href') || '';
+                          var hasDl = this.hasAttribute('download');
+                          if (hasDl && (href.indexOf('blob:') === 0 || href.indexOf('data:') === 0)) {
+                            window.__rlDownloadBlob(href, this.getAttribute('download') || 'export.json', '');
+                            return;
+                          }
+                        } catch(e) {}
+                        return origClick.apply(this, arguments);
                       };
                       document.addEventListener('click', function(ev) {
                         var a = ev.target && ev.target.closest ? ev.target.closest('a[download]') : null;
                         if (!a) return;
                         var href = a.getAttribute('href') || '';
-                        if (href.indexOf('blob:') === 0) {
+                        if (href.indexOf('blob:') === 0 || href.indexOf('data:') === 0) {
                           ev.preventDefault();
                           window.__rlDownloadBlob(href, a.getAttribute('download') || 'export.json', '');
                         }
@@ -202,7 +320,7 @@ class MainActivity : AppCompatActivity() {
 
                 // Inject custom Room Logger dashboard CSS + floating Back button on LAN ESP32 / C3 pages
                 if (isLanEspHost(host)) {
-                    val activeTheme = prefs.getString("theme", "atelier") ?: "atelier"
+                    val activeTheme = prefs.getString("theme", "kinetic") ?: "kinetic"
                     val cssB64 = Base64.encodeToString(
                         buildEspOverlayCss(activeTheme).toByteArray(Charsets.UTF_8),
                         Base64.NO_WRAP
@@ -264,12 +382,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-            if (url.startsWith("blob:")) {
+            if (url.startsWith("blob:") || url.startsWith("data:")) {
                 val safeName = URLUtil.guessFileName(url, contentDisposition, mimeType)
                     .replace("'", "")
                 val safeMime = (mimeType ?: "application/octet-stream").replace("'", "")
                 webView.evaluateJavascript(
-                    "window.__rlDownloadBlob && window.__rlDownloadBlob('$url','$safeName','$safeMime');",
+                    "window.__rlDownloadBlob && window.__rlDownloadBlob(${JSONObject.quote(url)}, ${JSONObject.quote(safeName)}, ${JSONObject.quote(safeMime)});",
                     null
                 )
             } else {
@@ -279,14 +397,18 @@ class MainActivity : AppCompatActivity() {
                         setMimeType(mimeType)
                         addRequestHeader("User-Agent", userAgent)
                         setTitle(filename)
+                        setDescription("Downloading from Room Logger")
                         setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                         setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
                     }
                     val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                    dm.enqueue(req)
-                    Toast.makeText(this, "Downloading $filename", Toast.LENGTH_SHORT).show()
-                } catch (_: Exception) {
-                    Toast.makeText(this, "Could not start download", Toast.LENGTH_SHORT).show()
+                    val dlId = dm.enqueue(req)
+                    trackedDownloads[dlId] = filename
+                    Toast.makeText(this, "Downloading $filename…", Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) {
+                    val msg = e.message ?: "Could not start download"
+                    showDownloadNotification("Download failed", msg, null, null)
+                    Toast.makeText(this, "Download failed: $msg", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -302,11 +424,19 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
+        // Always load homeUrl on fresh process launch (avoid restoring a dead random port from savedInstanceState)
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
+            val restoredUrl = webView.url.orEmpty()
+            if (restoredUrl.isBlank() || (restoredUrl.startsWith("http://127.0.0.1:") && !restoredUrl.startsWith("http://127.0.0.1:${assetServer!!.port}/"))) {
+                webView.loadUrl(homeUrl)
+            }
         } else {
             webView.loadUrl(homeUrl)
         }
+
+        // Silent background GitHub Web OTA check on startup
+        webView.postDelayed({ runOtaCheck(force = false, silent = true) }, 1800L)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -315,10 +445,122 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (downloadReceiverRegistered) {
+            try {
+                unregisterReceiver(downloadCompleteReceiver)
+            } catch (_: Exception) {
+            }
+            downloadReceiverRegistered = false
+        }
         lanExecutor.shutdownNow()
+        bgExecutor.shutdownNow()
         webView.destroy()
         assetServer?.stop()
         super.onDestroy()
+    }
+
+    private fun ensureDownloadNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val ch = NotificationChannel(
+                DOWNLOAD_CHANNEL_ID,
+                "File Downloads",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "Notifications when files are downloaded from Room Logger"
+            }
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                try {
+                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun formatBytes(bytes: Long): String = when {
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        else -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+    }
+
+    private fun showDownloadNotification(title: String, body: String, fileUri: Uri?, mimeType: String?) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            val openIntent = if (fileUri != null) {
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(fileUri, mimeType?.ifBlank { "*/*" } ?: "*/*")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            } else {
+                Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            val pi = PendingIntent.getActivity(
+                this,
+                notifIdSeq.incrementAndGet(),
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = NotificationCompat.Builder(this, DOWNLOAD_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(notifIdSeq.incrementAndGet(), notif)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun runOtaCheck(force: Boolean, silent: Boolean) {
+        bgExecutor.execute {
+            val res = WebOtaManager.checkAndUpdateSync(applicationContext, force = force)
+            val resJson = res.toJson()
+            runOnUiThread {
+                try {
+                    webView.evaluateJavascript(
+                        "window.__onApkOtaStatus && window.__onApkOtaStatus(${JSONObject.quote(resJson)});",
+                        null
+                    )
+                } catch (_: Exception) {
+                }
+                if (res.updated) {
+                    Toast.makeText(
+                        this,
+                        "Updated dashboard to v${res.activeVersion} from GitHub",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    try {
+                        webView.clearCache(true)
+                        if (homeUrl.isNotEmpty()) {
+                            webView.loadUrl("$homeUrl?ota=${System.currentTimeMillis()}")
+                        }
+                    } catch (_: Exception) {
+                    }
+                } else if (!silent) {
+                    Toast.makeText(this, res.message, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 
     private fun applyNativeThemeColors(theme: String) {
@@ -492,7 +734,6 @@ class MainActivity : AppCompatActivity() {
             }
             val savedHub = normalizeHostKey(prefs.getString("espHubHost", "").orEmpty())
             if (savedHub.isNotEmpty() && savedHub != h) {
-                // Do not send Hub credentials blindly to a different LAN host
                 return Pair("", "")
             }
         }
@@ -558,13 +799,65 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun isApk(): Boolean = true
 
+        // ---------- Persistent Native Key-Value Storage (survives restarts, port changes & OTA) ----------
+        @JavascriptInterface
+        fun getAllNativeKv(): String {
+            val obj = JSONObject()
+            try {
+                for ((k, v) in webKvPrefs.all) {
+                    if (v is String) obj.put(k, v)
+                }
+            } catch (_: Exception) {
+            }
+            return obj.toString()
+        }
+
+        @JavascriptInterface
+        fun setNativeKv(key: String, value: String) {
+            if (key.isBlank()) return
+            webKvPrefs.edit().putString(key, value).apply()
+            if (key == "roomlogger_fb-host" || key == "rl_fb_auth_secret") {
+                val host = if (key == "roomlogger_fb-host") value else null
+                val auth = if (key == "rl_fb_auth_secret") value else null
+                WidgetDataManager.saveConfigOnly(ctx.applicationContext, host, auth)
+                // Trigger a background widget sync so widgets immediately reflect the new host/key
+                bgExecutor.execute {
+                    try {
+                        WidgetDataManager.fetchFromFirebaseSync(ctx.applicationContext)
+                        WidgetDataManager.renderAllWidgets(ctx.applicationContext, refreshing = false)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun removeNativeKv(key: String) {
+            if (key.isBlank()) return
+            webKvPrefs.edit().remove(key).apply()
+            if (key == "roomlogger_fb-host") {
+                WidgetDataManager.saveConfigOnly(ctx.applicationContext, "", null)
+            } else if (key == "rl_fb_auth_secret") {
+                WidgetDataManager.saveConfigOnly(ctx.applicationContext, null, "")
+            }
+        }
+
+        // ---------- GitHub Web OTA Self-Updater ----------
+        @JavascriptInterface
+        fun getOtaInfo(): String = WebOtaManager.getInfoJson(ctx.applicationContext)
+
+        @JavascriptInterface
+        fun checkOtaUpdate(force: Boolean) {
+            runOtaCheck(force = force, silent = false)
+        }
+
         @JavascriptInterface
         fun getEspPrefs(): String {
             val obj = JSONObject().apply {
                 put("user", prefs.getString("espUser", "") ?: "")
                 put("hasPass", !prefs.getString("espPass", "").isNullOrEmpty())
                 put("lanDirect", prefs.getBoolean("lanDirect", true))
-                put("theme", prefs.getString("theme", "atelier") ?: "atelier")
+                put("theme", prefs.getString("theme", "kinetic") ?: "kinetic")
                 put("hubHost", prefs.getString("espHubHost", "") ?: "")
             }
             return obj.toString()
@@ -622,7 +915,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun setTheme(theme: String) {
-            val t = theme.trim().lowercase().ifEmpty { "atelier" }
+            val t = theme.trim().lowercase().ifEmpty { "kinetic" }
             prefs.edit().putString("theme", t).apply()
             applyNativeThemeColors(t)
         }
@@ -666,16 +959,35 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun notifyDownloadError(filename: String, reason: String) {
+            val safeName = filename.ifBlank { "file" }
+            val msg = "Download failed ($safeName): $reason"
+            showDownloadNotification("Download failed", msg, null, null)
+            runOnUiThread {
+                Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+                try {
+                    webView.evaluateJavascript(
+                        "window.__onApkDownloadDone && window.__onApkDownloadDone(false, ${JSONObject.quote(safeName)}, ${JSONObject.quote(msg)});",
+                        null
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun saveBase64File(filename: String, mimeType: String, base64Data: String) {
+            val safeName = filename.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                .ifBlank { "room-logger-export.json" }
+            val safeMime = mimeType.ifBlank { "application/octet-stream" }
             try {
-                val safeName = filename.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                    .ifBlank { "room-logger-export.json" }
                 val bytes = Base64.decode(base64Data, Base64.DEFAULT)
+                var savedUri: Uri? = null
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val values = ContentValues().apply {
                         put(MediaStore.Downloads.DISPLAY_NAME, safeName)
-                        put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
+                        put(MediaStore.Downloads.MIME_TYPE, safeMime)
                         put(MediaStore.Downloads.IS_PENDING, 1)
                     }
                     val resolver = ctx.contentResolver
@@ -685,19 +997,40 @@ class MainActivity : AppCompatActivity() {
                     values.clear()
                     values.put(MediaStore.Downloads.IS_PENDING, 0)
                     resolver.update(uri, values, null, null)
+                    savedUri = uri
                 } else {
                     @Suppress("DEPRECATION")
                     val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                     dir.mkdirs()
-                    FileOutputStream(File(dir, safeName)).use { it.write(bytes) }
+                    val outFile = File(dir, safeName)
+                    FileOutputStream(outFile).use { it.write(bytes) }
                 }
 
+                val sizeStr = formatBytes(bytes.size.toLong())
+                val msg = "Saved to Downloads/$safeName ($sizeStr)"
+                showDownloadNotification("Download complete", msg, savedUri, safeMime)
                 runOnUiThread {
-                    Toast.makeText(ctx, "Saved to Downloads/$safeName", Toast.LENGTH_LONG).show()
+                    Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+                    try {
+                        webView.evaluateJavascript(
+                            "window.__onApkDownloadDone && window.__onApkDownloadDone(true, ${JSONObject.quote(safeName)}, ${JSONObject.quote(msg)});",
+                            null
+                        )
+                    } catch (_: Exception) {
+                    }
                 }
             } catch (e: Exception) {
+                val errMsg = "Download failed ($safeName): ${e.message ?: "unknown error"}"
+                showDownloadNotification("Download failed", errMsg, null, null)
                 runOnUiThread {
-                    Toast.makeText(ctx, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(ctx, errMsg, Toast.LENGTH_LONG).show()
+                    try {
+                        webView.evaluateJavascript(
+                            "window.__onApkDownloadDone && window.__onApkDownloadDone(false, ${JSONObject.quote(safeName)}, ${JSONObject.quote(errMsg)});",
+                            null
+                        )
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }

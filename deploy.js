@@ -613,6 +613,23 @@
       if (patEl) patEl.value = localStorage.getItem(LS_PAT) || '';
     } catch(e){}
 
+    const persistGhInputs = () => {
+      try {
+        if (repoEl && repoEl.value.trim()) localStorage.setItem(LS_REPO, repoEl.value.trim());
+        if (brEl && brEl.value.trim()) localStorage.setItem(LS_BRANCH, brEl.value.trim());
+        if (patEl) {
+          const p = patEl.value.trim();
+          if (p) localStorage.setItem(LS_PAT, p);
+          else localStorage.removeItem(LS_PAT);
+        }
+      } catch(e){}
+    };
+    [repoEl, brEl, patEl].forEach(el => {
+      if (!el) return;
+      el.addEventListener('input', persistGhInputs);
+      el.addEventListener('change', persistGhInputs);
+    });
+
     const job = loadJob();
     renderDeployStatus(job);
     if (job && job.commitSha && job.inoChanged !== false && (!job.actionRun || job.actionRun.head_sha !== job.commitSha || job.actionRun.status !== 'completed')){

@@ -8,6 +8,44 @@
 <!-- PWA: manifest + icons + iOS's separate (non-manifest-based) install tags -->
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" id="meta-theme-color" content="#07090D">
+<script>(function(){
+  try {
+    var B = window.AndroidBridge;
+    if (B && typeof B.getAllNativeKv === 'function') {
+      var raw = B.getAllNativeKv();
+      var map = raw ? JSON.parse(raw) : {};
+      var keys = Object.keys(map || {});
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i], v = map[k];
+        if (typeof v === 'string' && v.length > 0) {
+          try { localStorage.setItem(k, v); } catch(_) {}
+        }
+      }
+      var MIRROR_RE = /^(roomlogger_|rl_fb_auth_secret$|rl_gh_|rl_gemini_|rl_theme$|rl_show_gaps$|rl_pack_mah_v1$)/;
+      var origSet = Storage.prototype.setItem;
+      var origRem = Storage.prototype.removeItem;
+      Storage.prototype.setItem = function(key, val) {
+        origSet.apply(this, arguments);
+        try {
+          if (this === window.localStorage && MIRROR_RE.test(String(key)) && typeof B.setNativeKv === 'function') {
+            B.setNativeKv(String(key), String(val == null ? '' : val));
+          }
+        } catch(_) {}
+      };
+      Storage.prototype.removeItem = function(key) {
+        origRem.apply(this, arguments);
+        try {
+          if (this === window.localStorage && MIRROR_RE.test(String(key)) && typeof B.removeNativeKv === 'function') {
+            B.removeNativeKv(String(key));
+          }
+        } catch(_) {}
+      };
+    }
+    window.__onApkDownloadDone = function(ok, filename, msg) {
+      if (typeof showToast === 'function') showToast(msg || (ok ? ('Saved ' + filename) : ('Download failed: ' + filename)));
+    };
+  } catch(e) {}
+})();</script>
 <script>(function(){try{var t=localStorage.getItem("rl_theme")||"kinetic";if(t!=="atelier"&&t!=="obsidian"&&t!=="kinetic")t="kinetic";document.documentElement.setAttribute("data-theme",t);var m=document.getElementById("meta-theme-color");if(m)m.setAttribute("content",t==="atelier"?"#F3EFE9":(t==="obsidian"?"#0B0F14":"#07090D"));}catch(e){document.documentElement.setAttribute("data-theme","kinetic");}})();</script>
 <link rel="icon" href="favicon-48.png" sizes="48x48" type="image/png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -541,8 +579,8 @@
 <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
 <link rel="preload" as="image" href="bg-backdrop.jpg">
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="base.css?v=3.37.3">
-<link rel="stylesheet" href="themes.css?v=3.37.3">
+<link rel="stylesheet" href="base.css?v=4.0.0">
+<link rel="stylesheet" href="themes.css?v=4.0.0">
 </head>
 <body>
 <!-- Apple Music-style animated halftone backdrop -->
@@ -598,7 +636,7 @@
     <div class="brand">
       <div class="led" id="fb-led"></div>
       <div>
-        <h1>Room Logger <span id="version-badge" style="font-size:10px;color:var(--muted-2);background:var(--panel-2);border:1px solid var(--border);border-radius:999px;padding:2px 7px;vertical-align:middle;margin-left:6px;">v3.37.3</span></h1>
+        <h1>Room Logger <span id="version-badge" style="font-size:10px;color:var(--muted-2);background:var(--panel-2);border:1px solid var(--border);border-radius:999px;padding:2px 7px;vertical-align:middle;margin-left:6px;">v4.0.0</span></h1>
         <div class="sub">esp32 · dht22 · firebase rtdb</div>
       </div>
     </div>
@@ -974,7 +1012,7 @@
           </div>
         </div>
 
-        <!-- Chaos Lab: Cosmetic Fault Injection, Overlay Graphs & Algorithm Accuracy Meter (v3.37.3) -->
+        <!-- Chaos Lab: Cosmetic Fault Injection, Overlay Graphs & Algorithm Accuracy Meter (v4.0.0) -->
         <div class="card expandable-card" id="card-chaos-lab" onclick="toggleCardExpand(event, this)">
           <div class="card-head-toggle" style="margin-bottom:4px;">
             <h2>Chaos Lab · Fault Stress &amp; Accuracy</h2>
@@ -1067,7 +1105,7 @@
                   <div class="vault-meta">Sudden single-point spikes, multi-point glitch bursts (2–6 readings), impossible slopes, or out-of-range readings are quarantined here before deletion and archived locally even after deleting from Firebase.</div>
                   <div class="field-row">
                     <label for="fb-auth-secret">Firebase DB secret (optional — only needed if your RTDB rules require auth for DELETE)</label>
-                    <input type="password" id="fb-auth-secret" placeholder="Leave blank if RTDB allows direct writes" autocomplete="off" onchange="saveFbAuthSecret()">
+                    <input type="password" id="fb-auth-secret" placeholder="Leave blank if RTDB allows direct writes" autocomplete="off" oninput="saveFbAuthSecret()" onchange="saveFbAuthSecret()">
                   </div>
                   <div class="controls-row" style="margin-top:8px;">
                     <button type="button" class="btn-ghost" onclick="exportAnomalyVault()">Download Vault JSON</button>
@@ -1413,16 +1451,35 @@
           </div>
         </div>
 
+        <!-- Master Key Vault & Device Access (v4.0.0) -->
+        <div class="card expandable-card" id="card-master-key" onclick="toggleCardExpand(event, this)">
+          <div class="card-head-toggle" style="margin-bottom:4px;">
+            <h2>Master Key &amp; Device Access</h2>
+            <div class="card-head-meta">
+              <span class="status-pill" id="master-status-pill">Checking…</span>
+              <span class="expand-chevron" aria-hidden="true">&#9662;</span>
+            </div>
+          </div>
+          <div class="ota-meta" id="master-key-summary">One Master Password or 1-tap approval sends all Firebase, GitHub, Gemini keys &amp; coordinates to any new login automatically.</div>
+          <div class="card-detail-drawer">
+            <div class="card-detail-content">
+              <div class="card-detail-inner-pad" id="master-key-slot">
+                <div class="ota-meta">Loading device identity…</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- App Settings & Theme Picker -->
         <div class="card expandable-card" id="card-app-settings" onclick="toggleCardExpand(event, this)">
           <div class="card-head-toggle" style="margin-bottom:4px;">
             <h2>App Theme &amp; Updates</h2>
             <div class="card-head-meta">
-              <span class="minimal-pill-hint">v3.37.3</span>
+              <span class="minimal-pill-hint">v4.0.0</span>
               <span class="expand-chevron" aria-hidden="true">&#9662;</span>
             </div>
           </div>
-          <div class="ota-meta" id="app-ver-meta">Running <b>v3.37.3</b> · checking GitHub for updates…</div>
+          <div class="ota-meta" id="app-ver-meta">Running <b>v4.0.0</b> · checking GitHub for updates…</div>
           <div class="card-detail-drawer">
             <div class="card-detail-content">
               <div class="card-detail-inner-pad">
@@ -1477,7 +1534,7 @@
     <!-- ==================== 4. SYSTEM (STORAGE, RAM & DIAGNOSTICS) ==================== -->
     <div id="view-system" class="tab-view" role="tabpanel">
       <div class="section-stack">
-        <!-- One-Click Repo Zip Deployer & Actions Monitor (v3.37.3) -->
+        <!-- One-Click Repo Zip Deployer & Actions Monitor (v4.0.0) -->
         <div class="card" id="card-repo-deploy">
           <div class="card-head-toggle" style="margin-bottom:4px;">
             <h2>One-Click Repo Deployer</h2>
@@ -1632,14 +1689,15 @@
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/hammer.js/2.0.8/hammer.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/chartjs-plugin-zoom/2.2.0/chartjs-plugin-zoom.min.js"></script>
-<script defer src="ui.js?v=3.37.3"></script>
-<script defer src="data.js?v=3.37.3"></script>
-<script defer src="cloud.js?v=3.37.3"></script>
-<script defer src="charts.js?v=3.37.3"></script>
-<script defer src="analytics.js?v=3.37.3"></script>
+<script defer src="ui.js?v=4.0.0"></script>
+<script defer src="data.js?v=4.0.0"></script>
+<script defer src="cloud.js?v=4.0.0"></script>
+<script defer src="charts.js?v=4.0.0"></script>
+<script defer src="analytics.js?v=4.0.0"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-<script defer src="recovery.js?v=3.37.3"></script>
-<script defer src="deploy.js?v=3.37.3"></script>
-<script defer src="chaos.js?v=3.37.3"></script>
+<script defer src="recovery.js?v=4.0.0"></script>
+<script defer src="deploy.js?v=4.0.0"></script>
+<script defer src="chaos.js?v=4.0.0"></script>
+<script defer src="master.js?v=4.0.0"></script>
 </body>
 </html>

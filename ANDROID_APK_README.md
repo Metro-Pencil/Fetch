@@ -1,15 +1,16 @@
-# Room Logger Android APK Builder
+# Room Logger Android APK (v4.0.0)
 
-This kit adds a native Android WebView app (`android_app/`) and an automatic GitHub Actions APK builder (`.github/workflows/build-apk.yml`) to your `Fetch` repository.
+This kit includes the native Android WebView + Home-Screen Widget app (`android_app/`) and the automatic GitHub Actions APK builder (`.github/workflows/build-apk.yml`).
 
-## Why this bypasses HTTPS blockages
-The app runs a lightweight built-in HTTP server on `http://127.0.0.1:48321` with `usesCleartextTraffic="true"` and `MIXED_CONTENT_ALWAYS_ALLOW`. Because the dashboard loads from plain HTTP loopback instead of `https://`, Android never blocks `http://192.168.x.x` requests to your ESP32 or ESP32-C3 Mini, while Firebase HTTPS, file uploads, blob exports (saved to `Downloads/`), and video audio playback all work normally.
+## Key Capabilities in v4.0.0
+- **Self-Updating Web Dashboard (GitHub OTA)**: Whenever you push dashboard updates (`index.html`, `*.js`, `*.css`, `app-version.json`) to GitHub, the APK automatically checks `app-version.json` on launch, downloads the updated web bundle into internal storage, and reloads — no APK reinstall needed for web updates.
+- **In-Place APK Upgrades**: `build-apk.yml` builds a release APK signed with a persistent release keystore (`android_app/app/roomlogger-release.jks`, or optional `ANDROID_KEYSTORE_BASE64` GitHub Secret) and a monotonically increasing `versionCode`. After replacing any older debug-signed APK once, every future APK updates cleanly in place without uninstalling.
+- **Native Settings Persistence**: RTDB host/secret, GitHub PAT/repo/branch, weather coordinates, and all preferences are mirrored to Android `SharedPreferences` and survive restarts and updates.
+- **Download Notifications**: All exported JSON/diagnostics/backup files and HTTP downloads post Android status-bar notifications and toasts confirming completion (with file size and tap-to-open) or failure.
+- **High-DPI Widget Graphs & Setup Alerts**: Home-screen widgets render sparklines at native high-DPI resolution matching exact resized dimensions and clearly indicate when Firebase host or RTDB key is missing/rejected.
 
 ## How to build your APK (Zero local setup)
-1. Extract this zip into the root of your `metro-pencil/Fetch` repository so `.github/workflows/build-apk.yml` and `android_app/` sit alongside `index.html`.
-2. Commit and push to `main`.
-3. Open **GitHub → Actions → Build Android Dashboard APK**.
-4. Once finished (~2 minutes), download `RoomLogger.apk` either from the workflow's **Artifacts** or directly on your phone from `https://metro-pencil.github.io/Fetch/apk/RoomLogger.apk`.
-5. Tap the APK on your Android phone and allow **Install unknown apps** if prompted.
-
-Every future push that edits `index.html` or any dashboard `.js`/`.css` file automatically rebuilds `apk/RoomLogger.apk` with the latest dashboard bundled inside.
+1. Extract `room-logger-v4.0.0.zip` into the root of your `metro-pencil/Fetch` repository and push to `main`.
+2. Open **GitHub → Actions → Build Android Dashboard APK**.
+3. Once finished (~2 minutes), download `RoomLogger.apk` from **Artifacts** or from `https://metro-pencil.github.io/Fetch/apk/RoomLogger.apk`.
+4. Note: If you have an older debug-signed APK (`v3.37.3` or earlier) installed, uninstall it **one last time** before installing `v4.0.0`. Every release from `v4.0.0` onward will install as an in-place **Update**.
