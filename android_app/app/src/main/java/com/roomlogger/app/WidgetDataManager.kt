@@ -595,7 +595,7 @@ object WidgetDataManager {
             "Open app"
         } else if (ageSec >= 0L) {
             val timeStr = if (snap.updatedMs > 0L) {
-                SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(snap.updatedMs))
+                SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(snap.updatedMs))
             } else ""
             if (timeStr.isNotEmpty()) "${formatAge(ageSec)} · $timeStr" else formatAge(ageSec)
         } else {
