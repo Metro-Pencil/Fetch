@@ -1,4 +1,9 @@
 <!-- VERSION RULE: Bump the app version by +1 (e.g. 4.0.1 -> 4.0.2 across app-version.json, ui.js, index.html, sw.js, build.gradle.kts) on EVERY edit, even a single line or word change. -->
+## v4.0.2
+- **Battery Graph Y-Axis & Canvas ID Fixes (`charts.js`)**: Fixed `'chart-batt-pct'` / `'chart-batt-volt'` canvas ID mismatches (`rt-` prefix) so `hwEventsOverlayPlugin` skips battery charts and `onViewChanged` applies `0.02 V` Y-zoom sensitivity to Battery Voltage; lowered Battery Voltage Y-axis floor from `2.8 V` to `2.0 V` so brownout sags aren't clipped; fixed `applyYAxisBounds()` floor/ceiling clamping to preserve full `minSpan` and anchored Battery % to an honest `0–100%` default scale.
+- **Wi-Fi TX Sag Rejection & Slope Despiking (`room_logger.ino` v3.32.1 `#42`)**: Spread `readAdcPinVolts()` across `24 × 3 ms` (~72 ms) with asymmetric outlier trimming (drop 8 lowest TX-sag samples + 4 highest spikes), and added a 3-point median filter in `computeBattSlope()` so brief brownout/TX dips don't corrupt `mV/hr` slope detection.
+- **Service Worker (`sw.js` `shell-v81`)**: Bumped cache version and added `master.js?v=4.0.2` to precache assets.
+
 ## v4.0.1
 - **12-Hour Widget Time**: Android home-screen widgets now display timestamps in 12-hour format (`h:mm a`, e.g. `11:22 PM`).
 - **Mandatory Version-Bump Clause**: Added a version-bump reminder header across all project source files.

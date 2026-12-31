@@ -596,7 +596,7 @@
   const hwEventsOverlayPlugin = {
     id: 'hwEventsOverlay',
     afterDatasetsDraw(chart){
-      if (chart && chart.canvas && (chart.canvas.id === 'chart-batt-pct' || chart.canvas.id === 'chart-batt-volt')) return;
+      if (chart && chart.canvas && (chart.canvas.id === 'rt-chart-batt-pct' || chart.canvas.id === 'rt-chart-batt-volt')) return;
       const evs = window.hwEventsList;
       if (!Array.isArray(evs) || !evs.length) return;
       const { ctx, chartArea, scales: { x } } = chart;
@@ -1099,8 +1099,15 @@
       yMin = lo - pad;
       yMax = hi + pad;
     }
-    if (clampLo !== null && yMin < clampLo) yMin = clampLo;
-    if (clampHi !== null && yMax > clampHi) yMax = clampHi;
+    if (clampLo !== null && yMin < clampLo){
+      yMin = clampLo;
+      if (span < minSpan) yMax = Math.max(yMax, yMin + minSpan);
+    }
+    if (clampHi !== null && yMax > clampHi){
+      yMax = clampHi;
+      if (span < minSpan) yMin = Math.min(yMin, yMax - minSpan);
+      if (clampLo !== null && yMin < clampLo) yMin = clampLo;
+    }
     const nextMin = Math.floor(yMin * 10) / 10;
     const nextMax = Math.ceil(yMax * 10) / 10;
     chart.options.scales.y.min = nextMin;
@@ -1420,8 +1427,8 @@
       chartBattVolt.data.datasets[0].data = battVoltPoints;
       chartBattPct.options.plugins.gapShading.gaps = gaps;
       chartBattVolt.options.plugins.gapShading.gaps = gaps;
-      applyYAxisBounds(chartBattPct, battPctPoints, null, 10.0, 0, 100);
-      applyYAxisBounds(chartBattVolt, battVoltPoints, null, 0.25, 2.8, 4.4);
+      applyYAxisBounds(chartBattPct, battPctPoints, null, 100.0, 0, 100);
+      applyYAxisBounds(chartBattVolt, battVoltPoints, null, 0.25, 2.0, 4.4);
       updateSeriesStats('batt-pct-stats', rawVis.filter(e => typeof e.bp === 'number').map(e => ({ y: e.bp })), '%', 1);
       updateSeriesStats('batt-volt-stats', rawVis.filter(e => typeof e.bv === 'number').map(e => ({ y: e.bv })), 'V', 2);
       chartBattPct.update('none');
@@ -1500,7 +1507,7 @@
   function onViewChanged({ chart }){
     const yScale = chart && chart.scales && chart.scales.y;
     if (yScale && chart._autoYMin !== undefined && chart._autoYMax !== undefined){
-      const yEps = (chart.canvas && chart.canvas.id === 'chart-batt-volt') ? 0.02 : 0.15;
+      const yEps = (chart.canvas && chart.canvas.id === 'rt-chart-batt-volt') ? 0.02 : 0.15;
       if (Math.abs(yScale.min - chart._autoYMin) > yEps || Math.abs(yScale.max - chart._autoYMax) > yEps){
         userZoomedYMap.set(chart, true);
       }

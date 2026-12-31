@@ -208,13 +208,16 @@ struct PowerSample {
 };
 
 static float readAdcPinVolts(uint8_t pin, float ratio) {
-  const int N = 16;
+  // Span ~72 ms (24 x 3 ms) so a single Wi-Fi TX current burst cannot pull
+  // every sample down; discard the 8 lowest (TX sags) and 4 highest (spikes).
+  const int N = 24;
+  const int DROP_LO = 8;
+  const int DROP_HI = 4;
   uint32_t samples[N];
   for (int i = 0; i < N; i++) {
     samples[i] = analogReadMilliVolts(pin);
-    delayMicroseconds(250);
+    if (i + 1 < N) delay(3);
   }
-  // Insertion sort to discard 2 lowest and 2 highest outliers
   for (int i = 1; i < N; i++) {
     uint32_t key = samples[i];
     int j = i - 1;
@@ -225,8 +228,8 @@ static float readAdcPinVolts(uint8_t pin, float ratio) {
     samples[j + 1] = key;
   }
   uint32_t sum = 0;
-  for (int i = 2; i < N - 2; i++) sum += samples[i];
-  float avgMv = (float)sum / (float)(N - 4);
+  for (int i = DROP_LO; i < N - DROP_HI; i++) sum += samples[i];
+  float avgMv = (float)sum / (float)(N - DROP_LO - DROP_HI);
   return (avgMv / 1000.0f) * ratio;
 }
 
@@ -276,11 +279,25 @@ static bool computeBattSlope(float &outSlopeMvHr, float &outDeltaMv) {
   uint32_t spanMs = pts[n - 1].ms - t0;
   if (spanMs < BATT_SLOPE_MIN_SPAN_MS) return false;
 
+  // 3-point median despike so a single brownout/TX sag cannot blow up mV/hr
+  float vClean[BATT_SLOPE_RING_CAP];
+  for (int i = 0; i < n; i++) {
+    if (n >= 5 && i > 0 && i < n - 1) {
+      float a = pts[i - 1].v, b = pts[i].v, c = pts[i + 1].v;
+      if (a > b) { float tmp = a; a = b; b = tmp; }
+      if (b > c) { float tmp = b; b = c; c = tmp; }
+      if (a > b) { float tmp = a; a = b; b = tmp; }
+      vClean[i] = b;
+    } else {
+      vClean[i] = pts[i].v;
+    }
+  }
+
   int edgeN = (n >= 6) ? 2 : 1;
   float startAvg = 0.0f, endAvg = 0.0f;
   for (int i = 0; i < edgeN; i++) {
-    startAvg += pts[i].v;
-    endAvg   += pts[n - 1 - i].v;
+    startAvg += vClean[i];
+    endAvg   += vClean[n - 1 - i];
   }
   startAvg /= (float)edgeN;
   endAvg   /= (float)edgeN;
@@ -289,7 +306,7 @@ static bool computeBattSlope(float &outSlopeMvHr, float &outDeltaMv) {
   double sx = 0, sy = 0, sxx = 0, sxy = 0;
   for (int i = 0; i < n; i++) {
     double x = (double)(pts[i].ms - t0) / 3600000.0; // hours
-    double y = (double)pts[i].v * 1000.0;            // mV
+    double y = (double)vClean[i] * 1000.0;           // mV
     sx += x; sy += y; sxx += x * x; sxy += x * y;
   }
   double denom = (double)n * sxx - sx * sx;
@@ -2259,8 +2276,8 @@ SemaphoreHandle_t telemMutex        = NULL;
 SemaphoreHandle_t fsMutex           = NULL;
 // Independent ESP32 firmware version & build counter (single source of truth for build.yml & PWA).
 // Increment FW_BUILD by +1 on EVERY change to room_logger.ino; NEVER bump for dashboard-only changes!
-#define FW_VERSION "3.32.0"
-#define FW_BUILD   41
+#define FW_VERSION "3.32.1"
+#define FW_BUILD   42
 volatile bool ntpSyncedThisBoot     = false;
 bool          battTrackEnabled       = false;
 bool          wifiTrackEnabled       = false;
